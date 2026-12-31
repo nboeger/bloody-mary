@@ -87,3 +87,7 @@ See `examples/notes/build.sh` and `examples/notes/README.md`.
 - `examples/notes/README.md` — starter app and build/run flow
 - `AGENTS.md` — repo rules for coding agents
 - `skills/mary/SKILL.md` — reusable agent skill
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
