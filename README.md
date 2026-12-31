@@ -3,6 +3,8 @@
 A Blood-native web stack: an AI-friendly server framework, a browser/Wasm fetch bridge,
 and a runnable three-package starter.
 
+**Live site:** <https://bloody-mary.boeger-it.com/>
+
 ```text
 mary/            server framework: @derive(http.Api) + reusable http.App middleware layers
 mary.client/     pure browser/Wasm HTTP bridge: queue, wire format, JS fetch host
