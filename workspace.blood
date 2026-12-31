@@ -1,0 +1,13 @@
+Workspace {
+    members: [
+        "mary",
+        "mary.client",
+        "examples/notes/shared",
+        "examples/notes/blood-server",
+        "examples/notes/blood-ui",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

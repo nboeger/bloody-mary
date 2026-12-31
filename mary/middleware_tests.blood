@@ -1,0 +1,178 @@
+namespace mary
+
+@derive(std.Json, Eq, Show)
+struct Note {
+    id: u64,
+    title: str,
+}
+
+@derive(std.Json)
+struct NoteDraft {
+    title: str,
+}
+
+@derive(Copy, Eq, Show)
+enum NoteErr {
+    Missing,
+    Denied,
+    Internal,
+}
+
+impl http.Status for NoteErr {
+    fn status(e: Self) -> u16 {
+        match e {
+            .Missing => 404u16,
+            .Denied => 403u16,
+            .Internal => 500u16,
+        }
+    }
+}
+
+@derive(http.Api)
+service Notes {
+    @http.get(path: "/notes/{id}")
+    fn get(id: u64) -> Note fails { NoteErr }
+
+    @http.post(path: "/notes", status: 201)
+    @http.body(draft)
+    fn create(draft: NoteDraft) -> Note fails { NoteErr }
+
+    @http.get(path: "/custom")
+    fn custom() -> http.With<str>
+
+    @http.get(path: "/raw")
+    fn raw() -> http.Response
+}
+
+layer NotesLive: Notes {
+    fn get(id: u64) -> Note fails { NoteErr } {
+        if id == 0u64 { fail NoteErr.Missing }
+        if id == 1u64 { fail NoteErr.Internal }
+        Note { id, title: "note-${id}" }
+    }
+
+    fn create(draft: NoteDraft) -> Note fails { NoteErr } {
+        if draft.title == "bad" { fail NoteErr.Denied }
+        Note { id: 7u64, title: draft.title.clone() }
+    }
+
+    fn custom() -> http.With<str> {
+        http.With.new(200u16, "custom").with_header("X-Frame-Options", "SAMEORIGIN")
+    }
+
+    fn raw() -> http.Response {
+        http.Response.text(500u16, "database exploded")
+    }
+}
+
+priv fn cors_config() -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: ["https://app.example"],
+        allow_headers: "Content-Type, X-Request-Id",
+        max_age_secs: .Some(60u64),
+    }
+}
+
+test "middleware stack adds ids, security headers, CORS, and RFC 9457 errors" {
+    let cfg: http.CorsConfig = cors_config()
+    provide {
+        NotesLive,
+        Notes.Http.App,
+        RequestId,
+        SecurityHeaders,
+        Cors(cfg),
+        ProblemErrors(http.ProblemPolicy.production()),
+    } {
+        let basic = http.call_req(http.TestReq.get("/notes/2"))
+        assert basic.status == 200u16
+        assert basic.body_text()? == "{\"id\":2,\"title\":\"note-2\"}"
+        assert basic.header("X-Request-Id") == .Some("req-1")
+        assert basic.header("X-Content-Type-Options") == .Some("nosniff")
+        assert basic.header("X-Frame-Options") == .Some("DENY")
+        assert basic.header("Referrer-Policy") == .Some("no-referrer")
+
+        let supplied = http.call_req(http.TestReq.get("/notes/3").header("X-Request-Id", "trace-123"))
+        assert supplied.header("X-Request-Id") == .Some("trace-123")
+
+        let invalid = http.call_req(http.TestReq.get("/notes/3").header("X-Request-Id", "bad id"))
+        assert invalid.header("X-Request-Id") == .Some("req-2")
+
+        let custom = http.call_req(http.TestReq.get("/custom"))
+        assert custom.header("X-Frame-Options") == .Some("SAMEORIGIN")
+
+        let cors_hit = http.call_req(http.TestReq.get("/notes/2").header("Origin", "https://app.example"))
+        assert cors_hit.status == 200u16
+        assert cors_hit.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        assert cors_hit.header("Vary") == .Some("Origin")
+
+        let preflight = http.call_req(
+            http.TestReq.options("/notes/2")
+                .header("Origin", "https://app.example")
+                .header("Access-Control-Request-Method", "GET")
+        )
+        assert preflight.status == 204u16
+        assert preflight.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+        assert preflight.header("Access-Control-Allow-Methods") == .Some("GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        assert preflight.header("Access-Control-Max-Age") == .Some("60")
+
+        let denied = http.call_req(http.TestReq.get("/notes/2").header("Origin", "https://evil.example"))
+        assert denied.status == 200u16
+        assert denied.header("Access-Control-Allow-Origin") is .None
+        assert denied.header("Vary") == .Some("Origin")
+
+        let missing = http.call_req(http.TestReq.get("/notes/0"))
+        assert missing.status == 404u16
+        assert missing.content_type() == .Some("application/problem+json")
+        let missing_problem: http.ProblemDetails = missing.json<http.ProblemDetails>()?
+        assert missing_problem.status == .Some(404u16)
+        assert missing_problem.title == "Not Found"
+        assert missing_problem.detail == ""
+
+        let internal = http.call_req(http.TestReq.get("/raw"))
+        assert internal.status == 500u16
+        assert internal.content_type() == .Some("application/problem+json")
+        let internal_problem: http.ProblemDetails = internal.json<http.ProblemDetails>()?
+        assert internal_problem.title == "Internal Server Error"
+        assert internal_problem.detail == ""
+
+        let invalid_json = http.call_req(http.TestReq.post("/notes").body_json("{bad"))
+        assert invalid_json.status == 422u16
+        assert invalid_json.content_type() == .Some("application/problem+json")
+        let invalid_problem: http.ProblemDetails = invalid_json.json<http.ProblemDetails>()?
+        assert invalid_problem.detail.len() > 0u64
+
+        let forbidden = http.call_req(http.TestReq.post("/notes").json(NoteDraft { title: "bad" }))
+        assert forbidden.status == 403u16
+        assert forbidden.content_type() == .Some("application/problem+json")
+    }
+}
+
+test "development problem policy includes 500 detail" {
+    provide {
+        NotesLive,
+        Notes.Http.App,
+        ProblemErrors(http.ProblemPolicy.development()),
+    } {
+        let internal = http.call_req(http.TestReq.get("/raw"))
+        assert internal.status == 500u16
+        let problem: http.ProblemDetails = internal.json<http.ProblemDetails>()?
+        assert problem.detail == "database exploded"
+    }
+}
+
+test "CORS preflight works without a registered OPTIONS route and on 404" {
+    let cfg: http.CorsConfig = cors_config()
+    provide { NotesLive, Notes.Http.App, Cors(cfg) } {
+        let miss = http.call_req(
+            http.TestReq.options("/does/not/exist")
+                .header("Origin", "https://app.example")
+                .header("Access-Control-Request-Method", "GET")
+        )
+        assert miss.status == 204u16
+        assert miss.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+
+        let missing = http.call_req(http.TestReq.get("/does/not/exist").header("Origin", "https://app.example"))
+        assert missing.status == 404u16
+        assert missing.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    }
+}

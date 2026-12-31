@@ -1,0 +1,17 @@
+/// Small response constructors for common web responses not covered by `http.Response`.
+namespace mary
+
+/// `text/html; charset=utf-8` response with `status` and `body`.
+pub fn html(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("text/html; charset=utf-8")
+}
+
+/// Redirect response with `Location: location`. Prefer `301`, `302`, `303`, `307`, or `308`.
+pub fn redirect(status: u16, location: str) -> http.Response {
+    http.Response.empty(status).with_header("Location", location)
+}
+
+/// `201 Created` JSON response with a `Location` header.
+pub fn created<T: std.Json>(location: str, value: T) -> http.Response {
+    http.Response.json(201u16, value).with_header("Location", location)
+}

@@ -1,0 +1,66 @@
+namespace mary
+
+@derive(http.Api)
+service Ping {
+    @http.get(path: "/ping", description: "Health check")
+    fn ping() -> str
+}
+
+layer PingLive: Ping {
+    fn ping() -> str { "pong" }
+}
+
+@derive(http.Api)
+service Files {
+    @http.get(path: "/*path", public: true)
+    @http.request(req)
+    fn get(path: str, req: http.Request) -> http.Response
+}
+
+layer FilesLive: Files needs { std.sys.Fs } {
+    fn get(path: str, req: http.Request) -> http.Response {
+        let _ = path
+        mary.static_file("/www", req)
+    }
+}
+
+test "openapi_response publishes a JSON contract" {
+    let res: http.Response = mary.openapi_response(Ping.Http.contract())
+    assert res.status == 200u16
+    assert res.content_type == "application/json"
+    let text: str = std.bytes.to_str(http.Body.as_bytes(res.body)) ?? ""
+    assert text.contains("/ping")
+    assert text.contains("Health check")
+}
+
+test "static_file serves files and rejects missing paths under MemFs" {
+    provide { std.sys.MemFs(), FilesLive, Files.Http.App } {
+        std.sys.Fs.make_dir_all("/www")?
+        std.sys.write_text("/www/hello.txt", "hello static")?
+        let ok = http.call_req(http.TestReq.get("/hello.txt"))
+        assert ok.status == 200u16
+        assert ok.body_text()? == "hello static"
+        let missing = http.call_req(http.TestReq.get("/missing.txt"))
+        assert missing.status == 404u16
+    }
+}
+
+test "response helpers set media types and locations" {
+    let page: http.Response = mary.html(200u16, "<h1>Hi</h1>")
+    assert page.content_type == "text/html; charset=utf-8"
+    assert std.bytes.to_str(http.Body.as_bytes(page.body))? == "<h1>Hi</h1>"
+
+    let go: http.Response = mary.redirect(302u16, "/login")
+    assert go.status == 302u16
+    assert go.header("Location") == .Some("/login")
+
+    let made: http.Response = mary.created("/notes/7", NoteResp { id: 7u64 })
+    assert made.status == 201u16
+    assert made.content_type == "application/json"
+    assert made.header("Location") == .Some("/notes/7")
+}
+
+@derive(std.Json, Copy)
+struct NoteResp {
+    id: u64,
+}

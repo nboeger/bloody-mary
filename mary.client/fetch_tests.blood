@@ -1,0 +1,129 @@
+namespace mary.client.test
+
+test "bridge encodes, queues, delivers, and matches request ids" {
+    let bridge: mary.client.Bridge = mary.client.Bridge.new()
+    let id1: u64 = bridge.send(.Post, "/api/notes?q=1", "Content-Type: application/json\r\n", b"{\"title\":\"hi\"}")
+    assert id1 == 1u64
+    let id2: u64 = bridge.send(.Get, "/api/notes/2")
+    assert id2 == 2u64
+    assert bridge.outgoing_count() == 2u64
+
+    // Too-small output returns required size and leaves the queue untouched.
+    let small: [u8; 4] = [0u8; 4]
+    let need: u64 = bridge.write_next(mut small)
+    assert need > 4u64
+    assert bridge.outgoing_count() == 2u64
+    assert small[0] == 0u8
+
+    let buf: [u8; 4096] = [0u8; 4096]
+    let wrote: u64 = bridge.write_next(mut buf)
+    assert wrote > 0u64 && wrote <= 4096u64
+    assert bridge.outgoing_count() == 1u64
+    let first: mary.client.Outgoing = mary.client.wire.decode_request(buf[0..wrote])?
+    assert first.id == 1u64
+    assert first.request.method is .Post
+    assert first.request.url == "/api/notes?q=1"
+    assert first.request.headers == "Content-Type: application/json\r\n"
+    assert std.bytes.to_str(first.request.body.view_of())? == "{\"title\":\"hi\"}"
+
+    let wrote2: u64 = bridge.write_next(mut buf)
+    assert wrote2 > 0u64
+    let second: mary.client.Outgoing = mary.client.wire.decode_request(buf[0..wrote2])?
+    assert second.id == 2u64
+    assert second.request.method is .Get
+    assert second.request.url == "/api/notes/2"
+    assert second.request.body.len() == 0u64
+    assert bridge.write_next(mut buf) == 0u64
+    assert bridge.outgoing_count() == 0u64
+
+    // Responses may arrive out of order; take_response_for selects by id.
+    let wire_buf: [u8; 2048] = [0u8; 2048]
+    let r2: mary.client.Incoming = mary.client.Incoming {
+        id: 2u64,
+        response: mary.client.Response { status: 200u16, headers: "Content-Type: text/plain\r\n", body: b"two".to_vec() },
+    }
+    let n2: u64 = mary.client.wire.encode_response(r2, mut wire_buf)
+    assert bridge.complete(wire_buf[0..n2])
+    let r1: mary.client.Incoming = mary.client.Incoming {
+        id: 1u64,
+        response: mary.client.Response { status: 201u16, headers: "Location: /api/notes/1\r\n", body: b"one".to_vec() },
+    }
+    let n1: u64 = mary.client.wire.encode_response(r1, mut wire_buf)
+    assert bridge.complete(wire_buf[0..n1])
+    assert bridge.incoming_count() == 2u64
+
+    let got1: mary.client.Response = bridge.take_response_for(1u64) ?? {
+        assert false
+        mary.client.Response { status: 0u16, headers: "", body: [] }
+    }
+    assert got1.status == 201u16
+    assert got1.is_ok()
+    assert got1.body_text() == "one"
+    let got2: mary.client.Response = bridge.take_response() ?? {
+        assert false
+        mary.client.Response { status: 0u16, headers: "", body: [] }
+    }
+    assert got2.status == 200u16
+    assert got2.body_text() == "two"
+    assert bridge.incoming_count() == 0u64
+    assert bridge.take_response() is .None
+}
+
+test "wire rejects malformed frames and respects magic, tags, and trailing bytes" {
+    let bridge: mary.client.Bridge = mary.client.Bridge.new()
+    assert !bridge.complete(b"not a wire frame")
+    assert !bridge.complete(b"")
+
+    let out: mary.client.Outgoing = mary.client.Outgoing {
+        id: 9u64,
+        request: mary.client.Request { method: .Delete, url: "/x", headers: "", body: [] },
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = mary.client.wire.encode_request(out, mut buf)
+    assert n > 0u64
+    let decoded: mary.client.Outgoing = mary.client.wire.decode_request(buf[0..n])?
+    assert decoded.id == 9u64
+    assert decoded.request.method is .Delete
+
+    // Bad magic.
+    let bad_magic: [u8; 256] = [0u8; 256]
+    for i in 0..n { bad_magic[i] = buf[i] }
+    bad_magic[0] = 0u8
+    assert (try { mary.client.wire.decode_request(bad_magic[0..n])?; true } catch { std.Malformed { .. } => false }) == false
+
+    // Trailing byte.
+    buf[n] = 0xAAu8
+    assert (try { mary.client.wire.decode_request(buf[0..n + 1u64])?; true } catch { std.Malformed { .. } => false }) == false
+
+    // Unknown method tag.
+    let bad_tag: [u8; 256] = [0u8; 256]
+    for i in 0..n { bad_tag[i] = buf[i] }
+    bad_tag[12] = 0x7Fu8
+    bad_tag[13] = 0u8
+    assert (try { mary.client.wire.decode_request(bad_tag[0..n])?; true } catch { std.Malformed { .. } => false }) == false
+}
+
+test "transport error responses are represented as status zero" {
+    let err: mary.client.Response = mary.client.Response { status: 0u16, headers: "", body: b"network down".to_vec() }
+    assert err.is_transport_error()
+    assert !err.is_ok()
+    assert err.body_text() == "network down"
+}
+
+test "request wire fixture matches the JS bridge bytes" {
+    let out: mary.client.Outgoing = mary.client.Outgoing {
+        id: 1u64,
+        request: mary.client.Request { method: .Get, url: "/x", headers: "", body: [] },
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = mary.client.wire.encode_request(out, mut buf)
+    assert std.enc.hex_str(buf[0..n]) == "3159524d01000000000000000100020000002f780000000000000000"
+
+    let raw: Vec<u8> = std.enc.hex_decode_vec("3159524d01000000000000000100020000002f780000000000000000")?
+    let decoded: mary.client.Outgoing = mary.client.wire.decode_request(raw.view_of())?
+    assert decoded.id == 1u64
+    assert decoded.request.method is .Get
+    assert decoded.request.url == "/x"
+    assert decoded.request.headers == ""
+    assert decoded.request.body.len() == 0u64
+}

@@ -1,0 +1,13 @@
+/// Domain types shared by the native server and the browser Wasm UI.
+namespace shared
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: u64,
+    pub title: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NewNote {
+    pub title: str,
+}

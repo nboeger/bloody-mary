@@ -1,0 +1,148 @@
+/// Small, composable middleware layers for `http.App`.
+///
+/// Every layer forwards `routes` to the wrapped `http.App` and wraps `handle`. Provide them
+/// after the application layer in `main`:
+///
+///     provide {
+///         Notes.Live,
+///         Notes.Http.App,
+///         mary.RequestId,
+///         mary.SecurityHeaders,
+///         mary.Cors(config),
+///         mary.ProblemErrors(http.ProblemPolicy.production()),
+///         http.Exchange.FromApp,
+///     } {
+///         mary.serve_graceful(8080)?
+///     }
+namespace mary
+
+/// Adds `X-Request-Id` to every response.
+///
+/// A valid incoming `X-Request-Id` (1 to 64 visible ASCII bytes) is echoed; otherwise a
+/// generated `req-<n>` identifier is used. The counter is per-layer and lock-free.
+pub layer RequestId: http.App needs { http.App } {
+    let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let supplied: Option<str> = req.header("X-Request-Id")
+        let id: str = match supplied {
+            .Some(value) if valid_request_id(value) => value.clone(),
+            _ => next_request_id(seq),
+        }
+        let res: http.Response = http.App.handle(mut req)
+        res.with_header("X-Request-Id", id)
+    }
+}
+
+/// Adds defensive response headers when the handler has not set them:
+/// `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+/// `Referrer-Policy: no-referrer`.
+pub layer SecurityHeaders: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res: http.Response = http.App.handle(mut req)
+        res = ensure_header(move res, "X-Content-Type-Options", "nosniff")
+        res = ensure_header(move res, "X-Frame-Options", "DENY")
+        ensure_header(move res, "Referrer-Policy", "no-referrer")
+    }
+}
+
+/// Applies CORS preflight and response headers for `config`.
+///
+/// Preflight `OPTIONS` requests are answered directly with `204 No Content`, even when no
+/// route is registered for them. Other responses, including `404`/`405` and errors, receive
+/// the CORS headers allowed by `config`.
+pub layer Cors(config: http.CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.cors_preflight(config) is .Some(answer) {
+            return answer
+        }
+        let res: http.Response = http.App.handle(mut req)
+        req.apply_cors(mut res, config)
+        res
+    }
+}
+
+/// Rewrites plain-text `4xx`/`5xx` responses into RFC 9457 `application/problem+json`.
+///
+/// Responses that are already JSON (`application/json` or `application/problem+json`) pass
+/// through unchanged. Original response headers (such as `Allow` or `Retry-After`) are
+/// preserved. When `policy` is `http.ProblemPolicy.Redact`, details on `5xx` responses are
+/// omitted.
+pub layer ProblemErrors(policy: http.ProblemPolicy): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res: http.Response = http.App.handle(mut req)
+        normalize_problem(res, policy)
+    }
+}
+
+priv fn valid_request_id(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for i in 0..n {
+        let b: u8 = value.byte(i)
+        if b < 33u8 || b > 126u8 { return false }
+    }
+    true
+}
+
+priv fn next_request_id(seq: std.sync.Atomic<u64>) -> str {
+    let n: u64 = seq.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    let out: str = "req-"
+    out.push_u64(n)
+    out
+}
+
+priv fn ensure_header(move res: http.Response, name: str, value: str) -> http.Response {
+    if res.header(name) is .None {
+        return res.with_header(name, value)
+    }
+    res
+}
+
+priv fn is_json_response(res: http.Response) -> bool {
+    res.content_type == "application/json" || res.content_type == http.PROBLEM_MEDIA_TYPE
+}
+
+priv fn response_body_text(res: http.Response) -> str {
+    match res.body {
+        .Text(text) => text.clone(),
+        .Empty | .Bytes(_) | .SizedEmpty(_) => "",
+    }
+}
+
+priv fn normalize_problem(move res: http.Response, policy: http.ProblemPolicy) -> http.Response {
+    if res.status < 400u16 || is_json_response(res) {
+        return res
+    }
+    let status: u16 = if res.status < 100u16 || res.status > 599u16 { 500u16 } else { res.status }
+    let details: http.ProblemDetails = http.ProblemDetails.from_status(status)
+    let raw: str = response_body_text(res)
+    let detail: str = raw.trim()
+    if detail.len() > 0u64 && !detail.eq_ignore_ascii_case(details.title) {
+        let expose: bool = status < 500u16 || policy is http.ProblemPolicy.IncludeDetails
+        if expose {
+            details.detail = detail.clone()
+        }
+    }
+    let encoded: str = std.json.encode(details)
+    res.status = status
+    res.content_type = http.PROBLEM_MEDIA_TYPE
+    res.body = http.Body.Text(encoded)
+    res
+}

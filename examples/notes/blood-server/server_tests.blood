@@ -1,0 +1,39 @@
+namespace blood_server
+
+test "notes API and UI bundle serve together over loopback" {
+    provide {
+        std.sys.MemFs(),
+        Notes.Live("/ui"),
+        Notes.Http.App,
+        mary.ProblemErrors(http.ProblemPolicy.production()),
+    } {
+        std.sys.Fs.make_dir_all("/ui")?
+        std.sys.write_text("/ui/index.html", "<html>notes ui</html>")?
+
+        let listed = http.call_req(http.TestReq.get("/api/notes"))
+        assert listed.status == 200u16
+        let notes: Vec<shared.Note> = listed.json<Vec<shared.Note>>()?
+        assert notes.len() == 1u64
+        assert notes[0].id == 1u64 && notes[0].title == "Welcome to Mary"
+
+        let made = http.call_req(http.TestReq.post("/api/notes").json(shared.NewNote { title: "Buy milk" }))
+        assert made.status == 201u16
+        let note: shared.Note = made.json<shared.Note>()?
+        assert note.id == 2u64 && note.title == "Buy milk"
+
+        let bad = http.call_req(http.TestReq.post("/api/notes").json(shared.NewNote { title: "" }))
+        assert bad.status == 422u16
+        assert bad.content_type() == .Some("application/problem+json")
+
+        let missing = http.call_req(http.TestReq.get("/api/notes/99"))
+        assert missing.status == 404u16
+
+        let root = http.call_req(http.TestReq.get("/"))
+        assert root.status == 200u16
+        assert root.body_text()? == "<html>notes ui</html>"
+
+        let client_route = http.call_req(http.TestReq.get("/notes/2"))
+        assert client_route.status == 200u16
+        assert client_route.body_text()? == "<html>notes ui</html>"
+    }
+}

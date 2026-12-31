@@ -1,0 +1,149 @@
+/// Little-endian wire format shared by Blood and `js/fetch_bridge.js`.
+///
+/// Request frame:
+///   magic:u32 (MRY1 = 0x4D525931), id:u64, method:u16,
+///   url_len:u32, url bytes, headers_len:u32, header-line bytes,
+///   body_len:u32, body bytes
+///
+/// Response frame:
+///   magic:u32 (MRY2 = 0x4D525932), id:u64, status:u16,
+///   headers_len:u32, header-line bytes, body_len:u32, body bytes
+namespace mary.client.wire
+
+pub const MAGIC_REQUEST: u32 = 0x4D525931u32
+pub const MAGIC_RESPONSE: u32 = 0x4D525932u32
+
+/// Encodes `item` into `out` when it fits and returns the required byte length.
+/// If `out` is too small, nothing is written and the required length is returned.
+pub fn encode_request(item: mary.client.Outgoing, mut out: [u8]) -> u64 {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        4u64 + 8u64 + 2u64 + 4u64 + item.request.url.len() + 4u64
+            + item.request.headers.len() + 4u64 + item.request.body.len(),
+    )
+    bytes.push_u32_le(MAGIC_REQUEST)
+    bytes.push_u64_le(item.id)
+    bytes.push_u16_le(mary.client.Method.tag(item.request.method))
+    push_str(mut bytes, item.request.url)
+    push_str(mut bytes, item.request.headers)
+    push_bytes(mut bytes, item.request.body.view_of())
+    copy_out(bytes, mut out)
+}
+
+/// Decodes a request frame.
+pub fn decode_request(bytes: [u8]) -> mary.client.Outgoing fails { std.Malformed } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    let magic: u32 = need_u32(mut r)?
+    if magic != MAGIC_REQUEST {
+        fail std.Malformed { at: 0u64 }
+    }
+    let id: u64 = need_u64(mut r)?
+    let tag: u16 = need_u16(mut r)?
+    let method: mary.client.Method = match mary.client.Method.from_tag(tag) {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: r.pos() - 2u64 },
+    }
+    let url: str = read_str(mut r)?
+    let headers: str = read_str(mut r)?
+    let body: Vec<u8> = read_body(mut r)?
+    require_end(r)?
+    mary.client.Outgoing {
+        id,
+        request: mary.client.Request { method, url, headers, body },
+    }
+}
+
+/// Encodes `item` into `out` when it fits and returns the required byte length.
+pub fn encode_response(item: mary.client.Incoming, mut out: [u8]) -> u64 {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        4u64 + 8u64 + 2u64 + 4u64 + item.response.headers.len() + 4u64
+            + item.response.body.len(),
+    )
+    bytes.push_u32_le(MAGIC_RESPONSE)
+    bytes.push_u64_le(item.id)
+    bytes.push_u16_le(item.response.status)
+    push_str(mut bytes, item.response.headers)
+    push_bytes(mut bytes, item.response.body.view_of())
+    copy_out(bytes, mut out)
+}
+
+/// Decodes a response frame.
+pub fn decode_response(bytes: [u8]) -> mary.client.Incoming fails { std.Malformed } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    let magic: u32 = need_u32(mut r)?
+    if magic != MAGIC_RESPONSE {
+        fail std.Malformed { at: 0u64 }
+    }
+    let id: u64 = need_u64(mut r)?
+    let status: u16 = need_u16(mut r)?
+    let headers: str = read_str(mut r)?
+    let body: Vec<u8> = read_body(mut r)?
+    require_end(r)?
+    mary.client.Incoming { id, response: mary.client.Response { status, headers, body } }
+}
+
+priv fn push_str(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u32_le(value.len().to_u32())
+    bytes.push_str(value)
+}
+
+priv fn push_bytes(mut bytes: std.bytes.Bytes, value: [u8]) {
+    bytes.push_u32_le(value.len.to_u32())
+    bytes.push_bytes(value)
+}
+
+priv fn copy_out(bytes: std.bytes.Bytes, mut out: [u8]) -> u64 {
+    let need: u64 = bytes.len()
+    if out.len() < need {
+        return need
+    }
+    let src: [u8] = bytes.view_of()
+    for i in 0..need {
+        out[i] = src[i]
+    }
+    need
+}
+
+priv fn need_u16(mut r: std.bytes.Reader) -> u16 fails { std.Malformed } {
+    match r.u16_le() {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: r.pos() },
+    }
+}
+
+priv fn need_u32(mut r: std.bytes.Reader) -> u32 fails { std.Malformed } {
+    match r.u32_le() {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: r.pos() },
+    }
+}
+
+priv fn need_u64(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    match r.u64_le() {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: r.pos() },
+    }
+}
+
+priv fn read_str(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let len: u64 = need_u32(mut r)?.to_u64()
+    let slice: [u8] = match r.take(len) {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: r.pos() },
+    }
+    std.bytes.to_str(slice)?
+}
+
+priv fn read_body(mut r: std.bytes.Reader) -> Vec<u8> fails { std.Malformed } {
+    let len: u64 = need_u32(mut r)?.to_u64()
+    let slice: [u8] = match r.take(len) {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: r.pos() },
+    }
+    slice.to_vec()
+}
+
+priv fn require_end(r: std.bytes.Reader) fails { std.Malformed } {
+    if r.remaining() != 0u64 {
+        fail std.Malformed { at: r.pos() }
+    }
+}

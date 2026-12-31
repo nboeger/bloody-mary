@@ -1,0 +1,222 @@
+/// Browser-safe HTTP request/response bridge for Blood compiled to WebAssembly.
+///
+/// The package is pure Blood (`caps: []`): no sockets, no `std.sys.Net`, no native deps.
+/// A JavaScript host performs `fetch` and exchanges wire-encoded bytes with Wasm through
+/// the tiny ABI documented in `README.md`; `js/fetch_bridge.js` implements that host side.
+namespace mary.client
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+}
+
+/// Uppercase HTTP method name used by `fetch`.
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+    }
+}
+
+/// Stable wire tag for the bridge ABI (1..=6).
+pub fn Method.tag(m: Method) -> u16 {
+    match m {
+        .Get => 1u16,
+        .Post => 2u16,
+        .Put => 3u16,
+        .Patch => 4u16,
+        .Delete => 5u16,
+        .Head => 6u16,
+    }
+}
+
+/// Decodes a bridge method tag, or `None` for an unknown tag.
+pub fn Method.from_tag(tag: u16) -> Option<Method> {
+    match tag {
+        1u16 => .Some(.Get),
+        2u16 => .Some(.Post),
+        3u16 => .Some(.Put),
+        4u16 => .Some(.Patch),
+        5u16 => .Some(.Delete),
+        6u16 => .Some(.Head),
+        _ => .None,
+    }
+}
+
+/// One HTTP request. `headers` is CRLF-separated `Name: value` lines.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: Method,
+    pub url: str,
+    pub headers: str,
+    pub body: Vec<u8>,
+}
+
+/// One HTTP response. `headers` is CRLF-separated `Name: value` lines.
+/// A `status` of `0` represents a transport failure and carries the error text in `body`.
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16,
+    pub headers: str,
+    pub body: Vec<u8>,
+}
+
+/// Whether `r` is a successful `2xx` response.
+pub fn Response.is_ok(r: Response) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+/// Whether `r` represents a failed browser `fetch` (transport error, status `0`).
+pub fn Response.is_transport_error(r: Response) -> bool {
+    r.status == 0u16
+}
+
+/// Decodes the body as UTF-8 (tolerant helper for JSON/text responses).
+pub fn Response.body_text(r: Response) -> str {
+    let bytes: [u8] = r.body.view_of()
+    std.bytes.to_str(bytes) ?? ""
+}
+
+/// Response paired with the request id assigned by [[Bridge.send]].
+@derive(Eq, Show)
+pub struct Incoming {
+    pub id: u64,
+    pub response: Response,
+}
+
+/// Request plus its bridge id.
+@derive(Eq, Show)
+pub struct Outgoing {
+    pub id: u64,
+    pub request: Request,
+}
+
+/// Queue between a Blood app and the browser `fetch` host.
+///
+/// The app calls [[Bridge.send]] to enqueue a request. The JS host pumps outbound requests
+/// with `mary_fetch_write_next` and posts responses back with `mary_fetch_complete`; the app
+/// later calls [[Bridge.take_response]] or [[Bridge.take_response_for]] on its update tick.
+pub struct Bridge {
+    next_id: u64 = 1u64,
+    outgoing: Vec<Outgoing> = [],
+    incoming: Vec<Incoming> = [],
+}
+
+/// Creates an empty bridge; request ids start at 1.
+pub fn Bridge.new() -> Bridge {
+    Bridge {}
+}
+
+/// Enqueues `method url` with header lines `headers` and body bytes `body`, returning the
+/// request id. The URL is relative to the page unless absolute; the JS host resolves a
+/// configured `baseUrl` if provided.
+pub fn Bridge.send(
+    mut b: Bridge,
+    method: Method,
+    url: str,
+    headers: str = "",
+    body: [u8] = b"",
+) -> u64 {
+    let id: u64 = b.next_id
+    b.next_id += 1u64
+    let copy: Vec<u8> = Vec.with_capacity(body.len())
+    copy.push_bytes(body)
+    b.outgoing.push(Outgoing {
+        id,
+        request: Request { method, url: url.clone(), headers: headers.clone(), body: move copy },
+    })
+    id
+}
+
+/// Number of requests waiting for the JS host to start.
+pub fn Bridge.outgoing_count(b: Bridge) -> u64 {
+    b.outgoing.len()
+}
+
+/// Number of completed responses waiting for the app to consume.
+pub fn Bridge.incoming_count(b: Bridge) -> u64 {
+    b.incoming.len()
+}
+
+/// Writes the oldest queued request to `out` and removes it if `out` is large enough.
+///
+/// Returns the number of bytes required for the full encoded request, or `0` when the queue
+/// is empty. If `out` is too small, nothing is removed and the return value exceeds
+/// `out.len()`; call again with a buffer of that size.
+pub fn Bridge.write_next(mut b: Bridge, mut out: [u8]) -> u64 {
+    if b.outgoing.len() == 0u64 {
+        return 0u64
+    }
+    let item: Outgoing = b.outgoing[0].clone()
+    let need: u64 = wire.encode_request(item, mut out)
+    if need > out.len() {
+        return need
+    }
+    let items: Vec<Outgoing> = std.mem.take(mut b.outgoing)
+    let first: bool = true
+    for queued in move items {
+        if first {
+            first = false
+        } else {
+            b.outgoing.push(queued)
+        }
+    }
+    need
+}
+
+/// Decodes a response envelope from the JS host and queues it. Returns `false` if the bytes
+/// are not a valid response wire frame.
+pub fn Bridge.complete(mut b: Bridge, bytes: [u8]) -> bool {
+    let incoming: Incoming = try {
+        wire.decode_response(bytes)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    b.incoming.push(incoming)
+    true
+}
+
+/// Removes and returns the oldest completed response, if any.
+pub fn Bridge.take_response(mut b: Bridge) -> Option<Response> {
+    if b.incoming.len() == 0u64 {
+        return .None
+    }
+    let items: Vec<Incoming> = std.mem.take(mut b.incoming)
+    let first: bool = true
+    let answer: Option<Response> = .None
+    for item in move items {
+        if first {
+            first = false
+            answer = .Some(item.response)
+        } else {
+            b.incoming.push(item)
+        }
+    }
+    answer
+}
+
+/// Removes and returns the completed response for `id`, leaving other responses queued.
+pub fn Bridge.take_response_for(mut b: Bridge, id: u64) -> Option<Response> {
+    if b.incoming.len() == 0u64 {
+        return .None
+    }
+    let items: Vec<Incoming> = std.mem.take(mut b.incoming)
+    let answer: Option<Response> = .None
+    for item in move items {
+        if answer is .None && item.id == id {
+            answer = .Some(item.response)
+        } else {
+            b.incoming.push(item)
+        }
+    }
+    answer
+}

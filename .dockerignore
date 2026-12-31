@@ -1,0 +1,6 @@
+.git
+.blood
+target
+examples/notes/blood-ui/dist
+*.o
+*.so

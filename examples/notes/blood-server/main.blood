@@ -1,0 +1,130 @@
+namespace blood_server
+
+@derive(Copy, Eq, Show)
+enum NoteErr {
+    Missing,
+    BadTitle,
+}
+
+impl http.Status for NoteErr {
+    fn status(e: Self) -> u16 {
+        match e {
+            .Missing => 404u16,
+            .BadTitle => 422u16,
+        }
+    }
+}
+
+@derive(http.Api)
+service Notes {
+    @http.get(path: "/api/notes")
+    fn list() -> Vec<shared.Note>
+
+    @http.get(path: "/api/notes/{id}")
+    fn get(id: u64) -> shared.Note fails { NoteErr }
+
+    @http.post(path: "/api/notes", status: 201)
+    @http.body(draft)
+    fn add(draft: shared.NewNote) -> shared.Note fails { NoteErr }
+
+    @http.get(path: "/*path", public: true)
+    @http.request(req)
+    fn ui(path: str, req: http.Request) -> http.Response
+}
+
+layer Notes.Live(ui_dir: str): Notes needs { std.sys.Fs } {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<shared.Note>>> = std.sync.Shared.new_mutex<Vec<shared.Note>>([
+        shared.Note { id: 1u64, title: "Welcome to Mary" },
+    ])
+
+    fn list() -> Vec<shared.Note> {
+        std.sync.Shared.with_mutex<Vec<shared.Note>, Vec<shared.Note>>(notes, |mut ns: Vec<shared.Note>| -> Vec<shared.Note> {
+            ns.clone()
+        })
+    }
+
+    fn get(id: u64) -> shared.Note fails { NoteErr } {
+        let found: Option<shared.Note> = std.sync.Shared.with_mutex<Vec<shared.Note>, Option<shared.Note>>(notes, |mut ns: Vec<shared.Note>| -> Option<shared.Note> {
+            ns.find({ n => n.id == id })
+        })
+        match found {
+            .Some(note) => note,
+            .None => fail NoteErr.Missing,
+        }
+    }
+
+    fn add(draft: shared.NewNote) -> shared.Note fails { NoteErr } {
+        if draft.title.len() == 0u64 {
+            fail NoteErr.BadTitle
+        }
+        std.sync.Shared.with_mutex<Vec<shared.Note>, shared.Note>(notes, |mut ns: Vec<shared.Note>| -> shared.Note {
+            let made: shared.Note = shared.Note { id: ns.len() + 1u64, title: draft.title.clone() }
+            ns.push(made.clone())
+            made
+        })
+    }
+
+    fn ui(path: str, req: http.Request) -> http.Response {
+        let _ = path
+        mary.web.serve_bundle(ui_dir, req, mary.web.WebOptions {})
+    }
+}
+
+priv fn parse_tls_names(raw: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in raw.split(",") {
+        let name: str = part.trim()
+        if name.len() > 0u64 {
+            names.push(name.clone())
+        }
+    }
+    names
+}
+
+pub fn main() fails {
+    std.sys.IoError,
+    http.RouteConflict,
+    tls.Error,
+    tls.ServerConfigError,
+} {
+    provide { std.sys.Host } {
+        let ui_dir: str = std.sys.Env.var("BLOOD_UI_DIR") ?? "blood-ui/dist"
+        let cors: http.CorsConfig = http.CorsConfig {
+            allow_origins: ["*"],
+            allow_headers: "Content-Type, X-Request-Id",
+        }
+        let cert_env: Option<str> = std.sys.Env.var("BLOOD_TLS_CERT")
+        let key_env: Option<str> = std.sys.Env.var("BLOOD_TLS_KEY")
+        match (cert_env, key_env) {
+            (.Some(cert_path), .Some(key_path)) => {
+                let names_raw: str = std.sys.Env.var("BLOOD_TLS_NAMES") ?? "localhost"
+                let names: Vec<str> = parse_tls_names(names_raw)
+                provide { tls.awslc.Sys, tls.awslc.Live } {
+                    let server: tls.Server = mary.tls_server(cert_path, key_path, names, ["http/1.1"])?
+                    provide {
+                        Notes.Live(ui_dir),
+                        Notes.Http.App,
+                        mary.RequestId,
+                        mary.SecurityHeaders,
+                        mary.Cors(cors),
+                        mary.ProblemErrors(http.ProblemPolicy.production()),
+                    } {
+                        mary.serve_tls_graceful(8443u16, move server, http.ServeOptions { addr: http.ANY_ADDR })?
+                    }
+                }
+            },
+            _ => {
+                provide {
+                    Notes.Live(ui_dir),
+                    Notes.Http.App,
+                    mary.RequestId,
+                    mary.SecurityHeaders,
+                    mary.Cors(cors),
+                    mary.ProblemErrors(http.ProblemPolicy.production()),
+                } {
+                    mary.serve_graceful(8080u16, http.ServeOptions { addr: http.ANY_ADDR })?
+                }
+            },
+        }
+    }
+}

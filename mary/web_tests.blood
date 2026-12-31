@@ -1,0 +1,93 @@
+namespace mary.test_web
+
+@derive(http.Api)
+service Assets {
+    @http.get(path: "/*path", public: true)
+    @http.request(req)
+    fn get(path: str, req: http.Request) -> http.Response
+}
+
+layer AssetsLive: Assets needs { std.sys.Fs } {
+    fn get(path: str, req: http.Request) -> http.Response {
+        let _ = path
+        mary.web.serve_bundle("/dist", req, mary.web.WebOptions {})
+    }
+}
+
+@derive(http.Api)
+service CustomAssets {
+    @http.get(path: "/*path", public: true)
+    @http.request(req)
+    fn get(path: str, req: http.Request) -> http.Response
+}
+
+layer CustomAssetsLive: CustomAssets needs { std.sys.Fs } {
+    fn get(path: str, req: http.Request) -> http.Response {
+        let _ = path
+        mary.web.serve_bundle(
+            "/dist",
+            req,
+            mary.web.WebOptions { index: "app.html", spa_fallback: false },
+        )
+    }
+}
+
+test "web bundle serves index, assets, wasm MIME, SPA fallback, and 404 assets" {
+    provide { std.sys.MemFs(), AssetsLive, Assets.Http.App } {
+        std.sys.Fs.make_dir_all("/dist/assets")?
+        std.sys.write_text("/dist/index.html", "<html>index</html>")?
+        std.sys.write_text("/dist/app.js", "console.log(1)")?
+        std.sys.write_text("/dist/assets/site.css", "body{}")?
+        std.sys.Fs.write("/dist/app.wasm", [0x00u8, 0x61u8, 0x73u8, 0x6Du8])?
+
+        let root = http.call_req(http.TestReq.get("/"))
+        assert root.status == 200u16
+        assert root.body_text()? == "<html>index</html>"
+        assert root.content_type() == .Some("text/html; charset=utf-8")
+        assert root.header("Cache-Control") == .Some("no-cache")
+
+        let js = http.call_req(http.TestReq.get("/app.js"))
+        assert js.status == 200u16
+        assert js.body_text()? == "console.log(1)"
+        assert js.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+        let wasm = http.call_req(http.TestReq.get("/app.wasm"))
+        assert wasm.status == 200u16
+        assert wasm.content_type() == .Some("application/wasm")
+
+        let client_route = http.call_req(http.TestReq.get("/notes/42"))
+        assert client_route.status == 200u16
+        assert client_route.body_text()? == "<html>index</html>"
+        assert client_route.header("Cache-Control") == .Some("no-cache")
+
+        let missing_asset = http.call_req(http.TestReq.get("/assets/missing.js"))
+        assert missing_asset.status == 404u16
+
+        let missing_route = http.call_req(http.TestReq.get("/notes/42/edit"))
+        assert missing_route.status == 200u16
+        assert missing_route.body_text()? == "<html>index</html>"
+
+        let post = http.call_req(http.TestReq.post("/app.js"))
+        assert post.status == 405u16
+        assert post.header("Allow") == .Some("GET, HEAD")
+
+        let head = http.call_req(http.TestReq.head("/app.js"))
+        assert head.status == 200u16
+        assert head.body_text()? == ""
+    }
+}
+
+test "web bundle options disable fallback and choose a custom index" {
+    provide { std.sys.MemFs(), CustomAssetsLive, CustomAssets.Http.App } {
+        std.sys.Fs.make_dir_all("/dist")?
+        std.sys.write_text("/dist/app.html", "<html>custom</html>")?
+        std.sys.write_text("/dist/app.js", "x")?
+
+        let root = http.call_req(http.TestReq.get("/"))
+        assert root.status == 200u16
+        assert root.body_text()? == "<html>custom</html>"
+
+        let missing = http.call_req(http.TestReq.get("/missing/route"))
+        assert missing.status == 404u16
+    }
+}

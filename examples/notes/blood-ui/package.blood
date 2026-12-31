@@ -1,0 +1,15 @@
+Package {
+    name: "blood_ui"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "mary.client", source: .Path { path: "../../../mary.client" } }
+        Dep { name: "shared", source: .Path { path: "../shared" } }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "ui_open", "ui_close", "ui_refresh", "ui_render",
+            "mary_fetch_write_next", "mary_fetch_complete",
+        ]
+    }
+}

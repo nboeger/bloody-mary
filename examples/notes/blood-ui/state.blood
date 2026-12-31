@@ -1,0 +1,80 @@
+/// UI model and rendering for the browser Wasm app.
+namespace blood_ui
+
+pub struct State {
+    pub bridge: mary.client.Bridge,
+    pub notes: Vec<shared.Note>,
+    pub status: str,
+}
+
+pub fn State.new() -> State {
+    State {
+        bridge: mary.client.Bridge.new(),
+        notes: [],
+        status: "Loading...",
+    }
+}
+
+/// Queues a refresh and returns the request id.
+pub fn State.refresh(mut st: State) -> u64 {
+    st.status = "Refreshing..."
+    st.bridge.send(.Get, "/api/notes")
+}
+
+/// Applies every completed response currently queued in the bridge.
+pub fn State.drain(mut st: State) {
+    loop {
+        match st.bridge.take_response() {
+            .Some(res) => apply_response(mut st, res),
+            .None => break,
+        }
+    }
+}
+
+/// Renders the current note list as an HTML fragment.
+pub fn State.render(st: State) -> str {
+    let out: str = "<div class=\"status\">"
+    out.push(escape_html(st.status))
+    out.push("</div><ul>")
+    for note in st.notes {
+        out.push("<li><strong>#")
+        out.push_u64(note.id)
+        out.push("</strong> ")
+        out.push(escape_html(note.title))
+        out.push("</li>")
+    }
+    out.push("</ul>")
+    out
+}
+
+priv fn apply_response(mut st: State, res: mary.client.Response) {
+    if res.is_transport_error() {
+        st.status = "Network error: "
+        st.status.push(res.body_text())
+        return
+    }
+    if res.status != 200u16 {
+        let msg: str = "HTTP "
+        msg.push_u64(res.status.to_u64())
+        st.status = move msg
+        return
+    }
+    let text: str = res.body_text()
+    let decoded: Vec<shared.Note> = try {
+        std.json.decode<Vec<shared.Note>>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            st.status = "Bad JSON response"
+            return
+        },
+    }
+    let _ = std.mem.replace(mut st.notes, move decoded)
+    st.status = "Notes"
+}
+
+pub fn escape_html(s: str) -> str {
+    let out: str = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out
+}

@@ -1,0 +1,53 @@
+/// Wasm export ABI consumed by `web/host.js` and `mary.client/js/fetch_bridge.js`.
+namespace blood_ui
+
+@export("ui_open")
+pub fn ui_open() -> u64 {
+    let st: State = State.new()
+    let _ = st.refresh()
+    std.hot.box_new<State>(move st)
+}
+
+@export("ui_close")
+pub fn ui_close(handle: u64) -> bool {
+    std.hot.try_box_drop<State>(handle)
+}
+
+@export("ui_refresh")
+pub fn ui_refresh(handle: u64) -> bool {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move st) }
+    let _ = st.refresh()
+    true
+}
+
+@export("mary_fetch_write_next")
+pub fn fetch_write_next(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move st) }
+    st.bridge.write_next(mut out)
+}
+
+@export("mary_fetch_complete")
+pub fn fetch_complete(handle: u64, bytes: [u8]) -> bool {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move st) }
+    st.bridge.complete(bytes)
+}
+
+@export("ui_render")
+pub fn ui_render(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move st) }
+    st.drain()
+    let html: str = st.render()
+    let need: u64 = html.len()
+    if out.len() < need {
+        return need
+    }
+    let src: [u8] = html
+    for i in 0..need {
+        out[i] = src[i]
+    }
+    need
+}

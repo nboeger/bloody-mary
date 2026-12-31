@@ -1,0 +1,42 @@
+namespace blood_ui
+
+test "state decodes notes, escapes HTML, and reports transport errors" {
+    let st: State = State.new()
+    let id: u64 = st.refresh()
+    assert st.bridge.outgoing_count() == 1u64
+    let incoming: mary.client.Incoming = mary.client.Incoming {
+        id,
+        response: mary.client.Response {
+            status: 200u16,
+            headers: "Content-Type: application/json\r\n",
+            body: b"[{\"id\":1,\"title\":\"<hello> & friends\"}]".to_vec(),
+        },
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n: u64 = mary.client.wire.encode_response(incoming, mut buf)
+    assert st.bridge.complete(buf[0..n])
+    st.drain()
+    assert st.notes.len() == 1u64
+    assert st.notes[0].title == "<hello> & friends"
+    let html: str = st.render()
+    assert html.contains("&lt;hello&gt; &amp; friends")
+    assert html.contains("#1")
+    assert html.contains("Notes")
+
+    let bad: mary.client.Response = mary.client.Response {
+        status: 0u16,
+        headers: "",
+        body: b"offline".to_vec(),
+    }
+    let _ = st.bridge.complete({
+        let wire: mary.client.Incoming = mary.client.Incoming { id: 99u64, response: bad }
+        let b: u64 = mary.client.wire.encode_response(wire, mut buf)
+        buf[0..b]
+    })
+    st.drain()
+    assert st.render().contains("Network error: offline")
+}
+
+test "escape_html escapes markup characters" {
+    assert escape_html("<a href=\"x\">&") == "&lt;a href=\"x\"&gt;&amp;"
+}

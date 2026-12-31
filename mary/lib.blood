@@ -1,0 +1,22 @@
+/// Mary is an opinionated, AI-friendly web framework built on Blood's `http` package.
+///
+/// The framework has one primary shape: declare a typed `service` with `@derive(http.Api)`,
+/// implement it in a `layer`, wrap it with the middleware layers in `middleware.blood`, and
+/// run it with the helpers in `server.blood`. Route paths, parameters, bodies, responses,
+/// error statuses and the typed client all come from the same declaration.
+namespace mary
+
+/// Framework release version.
+pub const VERSION: str = "0.1.0"
+
+/// Renders `contract` as an OpenAPI 3.1 JSON response.
+///
+/// Expose it from a derived API operation when the service should publish its own contract:
+///
+///     @http.get(path: "/openapi.json", public: true)
+///     fn openapi() -> http.Response {
+///         mary.openapi_response(Notes.Http.contract())
+///     }
+pub fn openapi_response(contract: http.ApiContract) -> http.Response {
+    http.Response.text(200u16, contract.openapi()).with_content_type("application/json")
+}

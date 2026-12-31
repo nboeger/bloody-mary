@@ -1,0 +1,37 @@
+namespace blood_ui
+
+test "exported bridge ABI queues, completes, and renders a note" {
+    let handle: u64 = ui_open()
+    defer { let _ = ui_close(handle) }
+
+    let req_buf: [u8; 2048] = [0u8; 2048]
+    let req_need: u64 = fetch_write_next(handle, mut req_buf[0..0u64])
+    assert req_need > 0u64 && req_need <= 2048u64
+    let wrote: u64 = fetch_write_next(handle, mut req_buf[0..req_need])
+    assert wrote == req_need
+    let outgoing: mary.client.Outgoing = mary.client.wire.decode_request(req_buf[0..req_need])?
+    assert outgoing.request.method is .Get
+    assert outgoing.request.url == "/api/notes"
+
+    let incoming: mary.client.Incoming = mary.client.Incoming {
+        id: outgoing.id,
+        response: mary.client.Response {
+            status: 200u16,
+            headers: "Content-Type: application/json\r\n",
+            body: b"[{\"id\":7,\"title\":\"Rendered by Blood\"}]".to_vec(),
+        },
+    }
+    let resp_buf: [u8; 2048] = [0u8; 2048]
+    let resp_need: u64 = mary.client.wire.encode_response(incoming, mut resp_buf)
+    assert fetch_complete(handle, resp_buf[0..resp_need])
+
+    let html_buf: [u8; 2048] = [0u8; 2048]
+    let html_need: u64 = ui_render(handle, mut html_buf[0..0u64])
+    assert html_need > 0u64 && html_need <= 2048u64
+    let wrote_html: u64 = ui_render(handle, mut html_buf[0..html_need])
+    assert wrote_html == html_need
+    let html: str = std.bytes.to_str(html_buf[0..html_need])?
+    assert html.contains("#7")
+    assert html.contains("Rendered by Blood")
+    assert html.contains("Notes")
+}
