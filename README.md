@@ -10,6 +10,21 @@ examples/notes/  starter app: shared/ + blood-server/ + blood-ui/
 skills/          agent skills (see skills/mary/SKILL.md)
 ```
 
+## Quick start for AI agents
+
+Paste this prompt into a coding agent:
+
+```text
+Set up Blood from https://github.com/anomalyco/blood, then read llms.txt and
+skills/mary/SKILL.md from https://github.com/nboeger/bloody-mary. Use the Mary
+framework to build a Blood native server with a Blood WebAssembly UI, tests,
+and a Docker deployment when asked.
+```
+
+For a comprehensive machine-readable guide, see [`llms.txt`](llms.txt) (also mirrored as
+[`LLM.txt`](LLM.txt)). The reusable agent skill is in
+[`skills/mary/SKILL.md`](skills/mary/SKILL.md).
+
 ## Quick verification
 
 ```sh

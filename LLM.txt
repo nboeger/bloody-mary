@@ -1,0 +1,1091 @@
+# Mary — AI guide (llms.txt)
+
+Canonical entry point for AI coding agents and LLMs using this repository.
+Mary is an opinionated, AI-friendly web framework for the Blood programming language,
+plus a browser/WebAssembly fetch bridge and a complete Blood server + Blood Wasm UI starter.
+
+Repository: https://github.com/nboeger/bloody-mary
+Blood compiler/runtime: https://github.com/anomalyco/blood (also https://blood-lang.org)
+License: MIT for Mary; Blood is MIT.
+
+> Status: Blood is early pre-alpha with no backward compatibility before 1.0.
+> Mary is 0.1.0 and its API may change. Blood's pure-Blood TLS/crypto is unaudited;
+> use `tls.awslc` for real HTTPS deployments. Runtime traps kill the server process;
+> Mary middleware cannot catch traps.
+
+---
+
+## 1. Fastest way for an AI agent to get started
+
+Copy/paste this prompt into a coding agent:
+
+```text
+Set up Blood from https://github.com/anomalyco/blood, then read llms.txt and
+skills/mary/SKILL.md from https://github.com/nboeger/bloody-mary. Use the Mary
+framework to build a Blood native server with a Blood WebAssembly UI, tests,
+and a Docker deployment when asked.
+```
+
+Manual setup on Linux x86-64/arm64 or macOS arm64:
+
+```sh
+# 1. Install Blood (needs Clang 16+; UI Wasm builds also need wasm-ld)
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+
+# 2. Get Mary
+git clone https://github.com/nboeger/bloody-mary
+cd bloody-mary
+
+# 3. Verify everything
+blood pkg lock
+blood check
+blood test
+blood lint
+node --test mary.client/js/fetch_bridge.test.mjs
+
+# 4. Build (needs wasm-ld for the UI; llvm/lld provides it)
+cd examples/notes
+./build.sh
+cd ../..
+blood build blood_server.main -o /tmp/mary-notes-server
+```
+
+Reading order for an agent:
+1. `llms.txt` (this file) — complete overview and rules.
+2. `skills/mary/SKILL.md` — concise operational skill.
+3. `README.md` — repository overview and quick start.
+4. `mary/README.md` — server framework details.
+5. `mary.client/README.md` — browser/Wasm bridge and wire ABI.
+6. `examples/notes/README.md` — full three-package starter and Docker flow.
+7. `AGENTS.md` — repository rules for agents.
+8. Tests: `mary/*_tests.blood`, `mary.client/fetch_tests.blood`,
+   `examples/notes/*/*_tests.blood`, `mary.client/js/fetch_bridge.test.mjs`.
+
+---
+
+## 2. Repository map
+
+```text
+workspace.blood                 Blood workspace: mary, mary.client, examples/notes/*
+package.lock                    Pin for official packages used by the workspace
+mary/                           Server framework package (name: mary)
+  lib.blood                     VERSION, openapi_response
+  middleware.blood              RequestId, SecurityHeaders, Cors, ProblemErrors
+  response.blood                html, redirect, created
+  server.blood                  static_file, serve_graceful, tls_server, serve_tls_graceful
+  web.blood                     namespace mary.web: serve_bundle, WebOptions
+  middleware_tests.blood        Behavioral examples/tests
+  server_tests.blood            Response helper + static/OpenAPI tests
+  web_tests.blood               UI bundle serving tests
+  README.md                     Detailed server framework docs
+mary.client/                    Browser/Wasm bridge package (name: mary.client, caps: [])
+  fetch.blood                   Method, Request, Response, Outgoing, Incoming, Bridge
+  wire.blood                    Little-endian request/response wire codec
+  fetch_tests.blood             Blood round-trip + JS cross-language fixture tests
+  js/fetch_bridge.js            Zero-dependency browser host: encode/decode + pumpFetchBridge
+  js/fetch_bridge.test.mjs      Node tests for codec and fetch pumping
+  js/package.json               {"type":"module"} for Node test interop
+  README.md                     Bridge API, wire format, Wasm ABI
+examples/notes/                 Full-stack starter (members of root workspace)
+  shared/                       Pure DTOs compiled into native server and Wasm UI
+  blood-server/                 Native Blood server: API + UI assets + optional HTTPS
+  blood-ui/                     Blood UI -> wasm32-unknown-unknown + tiny HTML/JS host
+  build.sh                      Builds ui.wasm and stages host files into blood-ui/dist
+  Dockerfile                    Multi-stage build -> ~11.5 MB distroless nonroot image
+  README.md                     Build/run/HTTPS/Docker instructions
+skills/mary/SKILL.md            Reusable agent skill
+AGENTS.md                       Repository agent rules
+llms.txt / LLM.txt              This guide (kept in sync)
+README.md                       Human + AI quick start
+```
+
+Namespaces/packages:
+- `mary` package exports namespace `mary` and sub-namespace `mary.web`.
+- `mary.client` package exports namespace `mary.client` and `mary.client.wire`.
+- `shared` package in the example exports namespace `shared`.
+- `blood_server` package in the example exports namespace `blood_server`.
+- `blood_ui` package in the example exports namespace `blood_ui`.
+- Blood package manifest dependency names match package names:
+  `Dep { name: "mary", ... }`, `Dep { name: "http", ... }`, etc.
+
+---
+
+## 3. Core mental model
+
+1. **One source of truth per API.** Declare a Blood `service` with `@derive(http.Api)`.
+   Its `@http.*` operation attributes define routes, binding, status, error mapping, typed
+   client, reverse URL builder, and OpenAPI contract. Implement the service in a `layer`.
+   No hidden global router and no runtime reflection.
+2. **Everything is statically typed and effect-checked.** Operation signatures and the
+   implementing layer must match. `needs { ... }` and `fails { ... }` are explicit. Services
+   declare no `needs`; a `layer` states all `needs` once on its header.
+3. **Middleware is a stack of `http.App` wrapper layers.** `routes` forwards to the inner
+   app; `handle` calls the inner app and wraps the response. Shared state lives in layer fields
+   (e.g. `std.sync.Shared<std.sync.Mutex<Vec<T>>>`) or services, never in globals.
+4. **Errors are values.** Fail with typed errors; implement `http.Status` to map them to
+   HTTP statuses. `mary.ProblemErrors` normalizes plain errors to RFC 9457
+   `application/problem+json` (production policy redacts `5xx` details).
+5. **Browser and server share Blood types.** Put `@derive(std.Json)` DTOs in `shared/` and
+   compile them into both the native server and the browser Wasm UI.
+6. **Browser/Wasm has no sockets.** `pkg/http` clients are socket/poll/TLS based and do not
+   run in browser Wasm. Use `mary.client.Bridge` + `mary.client/js/fetch_bridge.js` (JS `fetch`)
+   to perform HTTP in the browser.
+7. **Tests use loopback/in-memory services.** Use `http.Call.Loopback` for typed clients,
+   `http.call_req(http.TestReq... )` for raw requests, `provide` to swap dependencies, and
+   `std.sys.MemFs()` for in-memory files.
+
+---
+
+## 4. Installation and package setup
+
+### Install Blood
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version   # tested with Blood 0.0.28
+```
+
+Requirements: Clang 16+ (Docker example uses Ubuntu 24.04 clang 18), glibc 2.27+, Linux
+x86-64/arm64 or macOS arm64; `wasm-ld` from LLVM/lld is required to build the browser UI
+(`wasm32-unknown-unknown`). Docker build stage installs `clang lld`.
+
+### Manifest of a Mary app package
+
+`blood pkg add http` prints exact `Dep` and `Grant` lines. A minimal app manifest using Mary
+plus Mary's required packages looks like:
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "mary", source: .Path { path: "../mary" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Notes:
+- If `mary` and `http` are workspace members via `.Path`, grants belong in the root
+  `workspace.blood`, not inside each member `package.blood` (see root `workspace.blood` and
+  `examples/notes`). A standalone package keeps grants in its `package.blood`.
+- `caps` on the app package must cover every service `main` provides (e.g. `std.sys.Host`
+  needs `.Env`, `.Stdio`, `.Tty`, etc.). Narrow `Dep.caps` to what each dependency needs.
+- For HTTPS with the real backend add:
+  `Dep { name: "tls", source: .Blood, caps: [.Fs] }` and
+  `Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }`.
+  `tls.awslc` downloads a pinned static AWS-LC archive at build time and compiles a small C shim.
+- For a browser Wasm UI add `Dep { name: "mary.client", ... }` (pure, `caps: []`) and
+  `Dep { name: "shared", ... }`.
+
+Always run `blood pkg lock` after manifest changes. In workspaces `blood` finds the root
+`workspace.blood` from subdirectories.
+
+---
+
+## 5. Server framework: `mary`
+
+### 5.1 Identity / utility
+
+```blood
+pub const mary.VERSION: str   // "0.1.0"
+
+pub fn mary.openapi_response(contract: http.ApiContract) -> http.Response
+// returns 200 application/json with contract.openapi()
+```
+
+Typical self-documenting operation:
+
+```blood
+@http.get(path: "/openapi.json", public: true)
+fn openapi() -> http.Response
+
+// layer:
+fn openapi() -> http.Response {
+    mary.openapi_response(Notes.Http.contract())
+}
+```
+
+### 5.2 Schema-first service pattern
+
+```blood
+namespace app
+
+@derive(std.Json, Eq, Show)
+struct Note { id: u64, title: str }
+
+@derive(std.Json)
+struct NewNote { title: str }
+
+@derive(Copy, Eq, Show)
+enum NoteErr { Missing, BadTitle }
+
+impl http.Status for NoteErr {
+    fn status(e: Self) -> u16 {
+        match e {
+            .Missing => 404u16,
+            .BadTitle => 422u16,
+        }
+    }
+}
+
+@derive(http.Api)
+service Notes {
+    @http.get(path: "/api/notes")
+    fn list() -> Vec<Note>
+
+    @http.get(path: "/api/notes/{id}")
+    fn get(id: u64) -> Note fails { NoteErr }
+
+    @http.post(path: "/api/notes", status: 201)
+    @http.body(draft)
+    fn add(draft: NewNote) -> Note fails { NoteErr }
+
+    @http.get(path: "/*path", public: true)
+    @http.request(req)
+    fn ui(path: str, req: http.Request) -> http.Response
+}
+
+layer Notes.Live(ui_dir: str): Notes needs { std.sys.Fs } {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> =
+        std.sync.Shared.new_mutex<Vec<Note>>([Note { id: 1u64, title: "Welcome" }])
+
+    fn list() -> Vec<Note> {
+        std.sync.Shared.with_mutex<Vec<Note>, Vec<Note>>(notes, |mut ns: Vec<Note>| -> Vec<Note> {
+            ns.clone()
+        })
+    }
+
+    fn get(id: u64) -> Note fails { NoteErr } {
+        let found: Option<Note> = std.sync.Shared.with_mutex<Vec<Note>, Option<Note>>(
+            notes,
+            |mut ns: Vec<Note>| -> Option<Note> { ns.find({ n => n.id == id }) },
+        )
+        match found {
+            .Some(note) => note,
+            .None => fail NoteErr.Missing,
+        }
+    }
+
+    fn add(draft: NewNote) -> Note fails { NoteErr } {
+        if draft.title.len() == 0u64 { fail NoteErr.BadTitle }
+        std.sync.Shared.with_mutex<Vec<Note>, Note>(notes, |mut ns: Vec<Note>| -> Note {
+            let made: Note = Note { id: ns.len() + 1u64, title: draft.title.clone() }
+            ns.push(made.clone())
+            made
+        })
+    }
+
+    fn ui(path: str, req: http.Request) -> http.Response {
+        let _ = path
+        mary.web.serve_bundle(ui_dir, req, mary.web.WebOptions {})
+    }
+}
+```
+
+Rules:
+- A service operation cannot have `needs`; put `needs` once on the layer header. Operations
+  do not declare `needs` even if the layer does.
+- A layer implementing a multi-file service can live in another file in the same namespace.
+- Match enum payloads copy; use `.clone()` when moving a value into `Vec`/struct fields.
+- `for` loop variables borrow; `ns.find({ n => ... })` uses a closure; `Shared.with_mutex`
+  closures may require `|mut ns: ...|`.
+- `let` locals are mutable by default; **no `let mut`** exists in Blood.
+
+### 5.3 `http.Api` operation attributes
+
+Route attributes (exactly one per operation):
+`@http.get`, `.post`, `.put`, `.patch`, `.delete`, `.head`, `.options`, `.query`, `.connect`,
+`.trace`, `.mount`.
+
+Common keys:
+- `path: "/..."` — required; supports `{name}` params, inline affixes, `/*path` terminal
+  catch-all, and `/{id}` etc.
+- `status: 201` — reply status (default 200; final status `200..=599`).
+- `description: "..."` — OpenAPI summary (defaults to first doc comment line).
+- `public: true` — contract/OpenAPI metadata only; **not authentication**.
+- `max_body: N` — explicit request body byte cap.
+- `body_plan: .Discard | .Buffer | .Spool | .Pipe | .Worker` — request body handling plan.
+- `encoding: .Strict | .Encoded` — whether `%2F` is allowed inside path params (default
+  `.Strict` rejects; `.Encoded` permits inside `{param}`).
+
+Service attribute: `@http.Api(prefix: "/api", description: "...")` applies static prefix;
+`@http.mount(path: "/v1/...")` mounts child `ApiTable` services with parameters and handlers.
+
+Parameter binding attributes (on operation, keyed by parameter name):
+- `@http.body(p)`
+- `@http.form(p)` — `application/x-www-form-urlencoded`
+- `@http.raw_body(bytes)`
+- `@http.query_params(q: "q", tags: "tag", ...)`
+- `@http.query_struct(page)`
+- `@http.last_wins(q)` — keep last repeated query value
+- `@http.headers(tenant: "X-Tenant", ...)`
+- `@http.cookies(sid: "sid", ...)`
+- `@http.request(req)` — `http.Request`, `mut http.Request`, or `http.RequestHead`
+- Path params are matched by parameter name to `{name}` (`u64`, `bool`, `str`, fieldless
+  enums; query/header/cookie also allow `Option<T>` and `Vec<T>` for query).
+
+Return types supported by `@derive(http.Api)`:
+- JSON via `@derive(std.Json)`: structs, `Vec<T>`, etc. (`Response.json`)
+- `str` (`Response.text`), `()` (204/empty), `Vec<u8>` (binary)
+- `http.Response` (full escape hatch)
+- `http.With<T>` (`With.new(status, body).with_header(...)`) for custom status/headers
+- `fails { ... }` errors become replies via `impl http.Status`; JSON decode errors produce
+  RFC 9457 `422`; `http.Answered { answer: Response }` short-circuits a custom response.
+- `@http.head` returns `()`, `With<()>`, or `http.Response`.
+- `@http.mount` takes `mut http.At<Child.Http.Routes>` and returns `http.Response`.
+
+Derived companions for `@derive(http.Api) service Notes`:
+- `Notes.Http.App` — `layer ...: http.App needs { Notes }` for standalone serving.
+- `Notes.Http.contract() -> http.ApiContract`, `.openapi()`
+- `Notes.Http.Client { base: "http://local" }` with typed methods over `http.Call`
+- `Notes.Http.Url { prefix: "..." }` with `.of(.RouteVariant { ... })` reverse URLs
+- `Notes.Http.Routes`, `Notes.Http.Route`
+- `Notes.Http.handle(mut r: http.At<Notes.Http.Routes>) -> http.Response needs { Notes }`
+
+### 5.4 Middleware layers
+
+All Mary middleware are `http.App` wrappers; add them in `provide` after `App` layer:
+
+```blood
+let cors: http.CorsConfig = http.CorsConfig {
+    allow_origins: ["https://app.example"],
+    allow_headers: "Content-Type, X-Request-Id",
+    max_age_secs: .Some(60u64),
+}
+provide {
+    std.sys.Host,
+    Notes.Live("blood-ui/dist"),
+    Notes.Http.App,
+    mary.RequestId,
+    mary.SecurityHeaders,
+    mary.Cors(cors),
+    mary.ProblemErrors(http.ProblemPolicy.production()),
+} {
+    mary.serve_graceful(8080u16)?
+}
+```
+
+- **`RequestId`** (`layer`): adds `X-Request-Id`. Valid incoming value: 1–64 visible ASCII
+  bytes (`33..=126`), echoed; otherwise generates `req-<n>` from a per-layer atomic counter.
+- **`SecurityHeaders`** (`layer`): adds only when absent:
+  - `X-Content-Type-Options: nosniff`
+  - `X-Frame-Options: DENY`
+  - `Referrer-Policy: no-referrer`
+- **`Cors(config: http.CorsConfig)`** (`layer`): answers preflight `OPTIONS` (with `Origin`)
+  as `204` even without an `OPTIONS` route; applies CORS headers to all responses including
+  `404`/`405` and errors; disallowed origins still get 204 without allow headers; adds
+  `Vary: Origin` when an explicit allowlist is active.
+- **`ProblemErrors(policy: http.ProblemPolicy)`** (`layer`): rewrites plain-text `4xx`/`5xx`
+  responses to `application/problem+json` (RFC 9457), preserving headers (e.g. `Allow`,
+  `Retry-After`), leaves existing JSON/problem responses untouched. `ProblemPolicy.production()`
+  = `.Redact` omits `5xx` detail; `.development()` = `.IncludeDetails` retains detail.
+
+Custom middleware:
+
+```blood
+layer Wrap(config: MyConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let res: http.Response = http.App.handle(mut req)
+        res.with_header("X-Wrapped", "1")
+    }
+}
+```
+
+Layers can read app config/state from header parameters. Wrap order for same-service layers
+is resolved by `provide` (left-to-right).
+
+### 5.5 Response helpers
+
+Standard `pkg/http`:
+- `http.Response.json<T: std.Json>(status, value)`
+- `http.Response.text(status, move text)`
+- `http.Response.bytes(status, move Vec<u8>)`
+- `http.Response.empty(status)`, `.no_content()`, `.status(status)`, `.ok(text)`
+- `.with_header(name, value)`, `.with_added_header`, `.with_content_type`
+- `http.Response.status_problem(status)`, `.problem_json(status, value)`, `.problem(err)`
+
+Mary (`response.blood`):
+- `mary.html(status: u16, move body: str) -> http.Response` — `text/html; charset=utf-8`
+- `mary.redirect(status: u16, location: str) -> http.Response` — sets `Location`
+- `mary.created<T: std.Json>(location: str, value: T) -> http.Response` — 201 JSON + `Location`
+
+Error model:
+- Implement `impl http.Status for MyErr { fn status(e: Self) -> u16 { ... } }`.
+- Built-in mappings: `std.NotFound` 404, `std.Malformed` / `std.Overflow` 400,
+  `std.sys.IoError` 500.
+- Derived handlers map failures to status + reason phrase body; with `ProblemErrors` layer
+  they become structured RFC 9457 bodies.
+- To return a custom response from a handler, fail with `http.Answered { answer: response }`.
+
+### 5.6 Static files and UI bundle serving
+
+`mary.static_file(root: str, req: http.Request, options: http.FileOptions = http.FileOptions {}) -> http.Response needs { std.sys.Fs }`
+wraps `http.serve_file`; returns 400 on non-UTF-8 path. Traversal, dotfile, symlink,
+conditional requests, byte ranges, ETag, MIME sniffing come from `http.serve_file`.
+
+`mary.web` namespace (`mary/web.blood`):
+
+```blood
+pub struct mary.web.WebOptions {
+    pub index: str = "index.html"
+    pub assets_cache_control: Option<str> = .Some("public, max-age=31536000, immutable")
+    pub index_cache_control: Option<str> = .Some("no-cache")
+    pub spa_fallback: bool = true
+    pub symlinks: http.SymlinkPolicy = http.SymlinkPolicy.Forbid
+    pub dotfiles: http.DotfilePolicy = http.DotfilePolicy.Forbid
+    pub max_buffered_bytes: u64 = 16_777_216u64
+}
+
+pub fn mary.web.serve_bundle(
+    root: str,
+    req: http.Request,
+    options: mary.web.WebOptions = mary.web.WebOptions {},
+) -> http.Response needs { std.sys.Fs }
+```
+
+Behavior:
+- Only `GET`/`HEAD`; others get `405` with `Allow: GET, HEAD`.
+- `/` and `/<index>` use `index_cache_control`; other assets use `assets_cache_control`.
+- `.wasm` responses get `application/wasm` (overrides generic type on 200/206).
+- Missing path with a file extension (e.g. `/assets/missing.js`) returns `404` (no fallback).
+- Missing extensionless path (not `index`, no dot-prefixed segment, no `.`/`..`) falls back
+  to `<index>` when `spa_fallback` is true.
+- Use from a catch-all operation after API routes; router precedence `static > param > *` keeps
+  API routes ahead:
+
+```blood
+@http.get(path: "/*path", public: true)
+@http.request(req)
+fn ui(path: str, req: http.Request) -> http.Response
+
+// layer (needs { std.sys.Fs } on layer header):
+fn ui(path: str, req: http.Request) -> http.Response {
+    let _ = path
+    mary.web.serve_bundle("dist", req, mary.web.WebOptions {})
+}
+```
+
+### 5.7 Server startup and graceful shutdown
+
+`mary.serve_graceful`:
+
+```blood
+pub fn mary.serve_graceful(
+    port: u16,
+    options: http.ServeOptions = http.ServeOptions {},
+) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+  fails { std.sys.IoError, http.RouteConflict }
+```
+
+- Listens via `http.listen_on(options.addr, port)` (default `http.LOOPBACK`; containers use
+  `http.ServeOptions { addr: http.ANY_ADDR }`).
+- Opens `SIGINT`/`SIGTERM` watchers and calls `http.serve_on_signals` with drain from
+  `options.drain_ms` (default 5000 ms).
+- Requires `http.App` from `provide` and host services from `std.sys.Host` (included in
+  `Host`: Fs, Clock, Process, Net, Poll, Signals, Env, Stdio, Tty, Random, Unix, Dns,
+  TlsRoots). Typical main:
+
+```blood
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let ui_dir: str = std.sys.Env.var("BLOOD_UI_DIR") ?? "blood-ui/dist"
+        let cors: http.CorsConfig = http.CorsConfig { allow_origins: ["*"] }
+        provide {
+            Notes.Live(ui_dir),
+            Notes.Http.App,
+            mary.RequestId,
+            mary.SecurityHeaders,
+            mary.Cors(cors),
+            mary.ProblemErrors(http.ProblemPolicy.production()),
+        } {
+            mary.serve_graceful(8080u16, http.ServeOptions { addr: http.ANY_ADDR })?
+        }
+    }
+}
+```
+
+### 5.8 HTTPS / TLS
+
+Mary's TLS helpers (`mary/server.blood`):
+
+```blood
+pub fn mary.tls_server(
+    cert_path: str,
+    key_path: str,
+    names: [str],
+    alpn: [str] = ["http/1.1"],
+) -> tls.Server needs { std.sys.Fs, tls.Tls }
+  fails { std.sys.IoError, tls.Error, tls.ServerConfigError }
+
+pub fn mary.serve_tls_graceful(
+    port: u16,
+    move server: tls.Server,
+    options: http.ServeOptions = http.ServeOptions {},
+) needs {
+    http.App, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals,
+} fails { std.sys.IoError, http.RouteConflict }
+```
+
+`tls_server`:
+- Reads cert chain PEM + unencrypted private key PEM (`PKCS#8`, SEC1, or PKCS#1 RSA).
+- Builds a `tls.ServerIdentity` with `names` (DNS names/wildcards; default certificate
+  must be a leaf, `CA:FALSE`, not a self-signed CA certificate; use proper leaf cert).
+- Calls `tls.Tls.open_server(tls.ServerConfig { identities: [identity], alpn })`.
+- `mary` depends only on `tls` interfaces (`Dep { name: "tls", caps: [.Fs] }`); caller must
+  provide a `tls.Tls` backend:
+  - **Production:** `tls.awslc` — stats, audited AWS-LC, requires
+    `Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }` and
+    `provide { tls.awslc.Sys, tls.awslc.Live }`.
+  - **Tests/experiments only:** `tls.Unaudited` (pure Blood, unaudited).
+  - **No TLS:** `tls.Disabled` rejects TLS.
+- Pass `move server` to `serve_tls_graceful`. It binds `http.BoundServer` with
+  `options.addr/port/config/max_conns/tick_ms/drain_ms`, opens signals, internally provides
+  `http.Exchange.FromApp`, `Ticker.None`, `SseHub.None`, `WorkerLane.None`, `PipeLane.None`,
+  and calls `BoundServer.run_tls_on_signals`. On bind/signal errors it cleans up the linear
+  server handle.
+- This helper serves **HTTP/1.1 over TLS 1.3**. HTTP/2 requires custom use of
+  `http.accept_tls` + `H2Socket` with ALPN `["h2", "http/1.1"]`.
+- No built-in ACME/Let's Encrypt. Mount certificates from certbot/acme.sh or terminate ACME at
+  an external proxy (Caddy/Traefik).
+- Multi-domain SNI: `tls.ServerConfig` accepts `identities: Vec<ServerIdentity>` with `names`
+  (exact and `*.` wildcard) and `fallback: Option<u64>`. `mary.tls_server` currently loads one
+  identity; for multiple domains call `tls.Tls.open_server(tls.ServerConfig { identities: [...], alpn: ["http/1.1"] })`
+  directly (or add a future multi-cert helper).
+- Docker runtime is non-root; mounted cert/key files must be readable by the container user
+  (e.g. `chmod 644` on test files or proper secret ownership).
+
+Example HTTPS main (from `examples/notes/blood-server/main.blood`):
+
+```blood
+provide { std.sys.Host } {
+    // ... ui_dir/cors ...
+    let cert_env: Option<str> = std.sys.Env.var("BLOOD_TLS_CERT")
+    let key_env: Option<str> = std.sys.Env.var("BLOOD_TLS_KEY")
+    match (cert_env, key_env) {
+        (.Some(cert_path), .Some(key_path)) => {
+            let names_raw: str = std.sys.Env.var("BLOOD_TLS_NAMES") ?? "localhost"
+            let names: Vec<str> = parse_tls_names(names_raw) // comma-separated, trimmed
+            provide { tls.awslc.Sys, tls.awslc.Live } {
+                let server: tls.Server = mary.tls_server(cert_path, key_path, names, ["http/1.1"])?
+                provide { Notes.Live(ui_dir), Notes.Http.App, /* middleware */ } {
+                    mary.serve_tls_graceful(8443u16, move server,
+                        http.ServeOptions { addr: http.ANY_ADDR })?
+                }
+            }
+        },
+        _ => {
+            provide { Notes.Live(ui_dir), Notes.Http.App, /* middleware */ } {
+                mary.serve_graceful(8080u16, http.ServeOptions { addr: http.ANY_ADDR })?
+            }
+        },
+    }
+}
+```
+
+### 5.9 Virtual hosting / multi-domain routing / reverse proxy
+
+Current status:
+- `pkg/http` provides `http.HostRouter` and `http.HostRouterBuilder`:
+  - exact DNS, IPv4, bracketed IPv6, single-label `*.example.com` wildcard, and default host;
+  - `select_host`, `select_sni`, `match_bytes`, `match_target_bytes`, `HostMatch` with
+    `HostMismatch` (SNI/Host disagreement -> `421 Misdirected Request`);
+  - `HostRouterBuilder.add_host(pattern, router)`, `.set_default(router)`, `.compile()`.
+- `pkg/http` provides `http.Exchange` with `Outcome.Pipe { upstream: ClientRequest }` and
+  `http.PipeLane.Live(config)` (shared-poller upstream reverse proxy: hop-by-hop stripping,
+  streaming, timeouts, TLS upstream via `tls.Tls`, `HostLookup`, `TlsRoots`).
+- `mary` does **not yet** wrap these into a high-level `mary.Proxy`/virtual-host layer.
+  Current options:
+  1. Run one Mary app per domain/container behind a tiny reverse proxy (e.g. Caddy/Traefik/
+     nginx) — simplest today; Caddy/Traefik can also handle ACME certificates.
+  2. Build a custom `http.Exchange` using `HostRouter`/`HostRouterBuilder` and `Outcome.Pipe`
+     with `PipeLane.Live` for Blood-native domain routing/reverse proxying.
+  3. Multi-domain TLS certificates can already be handled by `tls.ServerConfig.identities`
+     with SNI (see 5.8); Host routing is independent of TLS cert selection.
+- Forward proxy/nginx features not built into Mary: ACME, path rewriting, caching, static
+  compression, rate limiting (use `pkg/ratelimit`/custom middleware if needed). `@http.get(public: true)`
+  is still only metadata; enforce auth in handlers/layers.
+
+### 5.10 Testing server apps
+
+Use `provide` and loopback/in-memory; never open real sockets or sleep on wall clock.
+
+```blood
+test "api over loopback" {
+    provide { std.sys.MemFs(), Notes.Live("/ui"), Notes.Http.App,
+               mary.ProblemErrors(http.ProblemPolicy.production()) } {
+        std.sys.Fs.make_dir_all("/ui")?
+        std.sys.write_text("/ui/index.html", "<html>ok</html>")?
+
+        let made = http.call_req(http.TestReq.post("/api/notes").json(NewNote { title: "milk" }))
+        assert made.status == 201u16
+        let note: Note = made.json<Note>()?
+
+        let body = http.call_req(http.TestReq.get("/api/notes")).json<Vec<Note>>()?
+        assert body.len() == 2u64
+
+        let missing = http.call_req(http.TestReq.get("/api/notes/0"))
+        assert missing.status == 404u16
+        assert missing.content_type() == .Some("application/problem+json")
+        let prob: http.ProblemDetails = missing.json<http.ProblemDetails>()?
+        assert prob.status == .Some(404u16)
+    }
+}
+
+test "typed client over loopback" {
+    provide { Notes.Live("dist"), Notes.Http.App, http.Call.Loopback } {
+        let api: Notes.Http.Client = Notes.Http.Client { base: "http://local" }
+        assert api.list()?.len() > 0u64
+        let created: Note = api.add(NewNote { title: "eggs" })?
+        assert created.title == "eggs"
+    }
+}
+```
+
+Testing helpers in `pkg/http`:
+- `http.call_req(req: http.TestReq, config: Config = Config {}) -> http.TestRes needs { App }`
+- `http.TestReq.get/post/put/patch/delete/head/options(target)`, `.json<T>`, `.body_json`,
+  `.body_text`, `.body_bytes`, `.header(name, value)`, `.bearer(token)`
+- `http.TestRes.status`, `.header(name)`, `.content_type()`, `.body_text()`, `.json<T>()`,
+  `.is_ok()`
+- `http.Call.Loopback` — `layer ...: Call needs { App }` for typed clients
+- `http.TestServer` / `http.call_exchange` for `http.Exchange` layers
+- `provide { std.sys.MemFs() }` — in-memory filesystem; `std.sys.Fs.make_dir_all`,
+  `std.sys.write_text`, `std.sys.Fs.write`, `std.sys.Fs.read_text`
+- `dbg(x)` prints to stderr; `blood test --show-output`
+
+Test commands:
+```sh
+blood check
+blood test
+blood test -k "substring"
+blood lint
+```
+
+---
+
+## 6. Browser / WebAssembly bridge: `mary.client`
+
+Package `mary.client`: pure Blood, `caps: []`, no sockets/native deps. Compiles into browser
+Wasm (or tests natively).
+
+### 6.1 Blood API (`namespace mary.client`)
+
+```blood
+@derive(Copy, Eq, Show)
+pub enum Method { Get, Post, Put, Patch, Delete, Head }
+pub fn Method.as_str(m: Method) -> str       // "GET", "POST", ...
+pub fn Method.tag(m: Method) -> u16          // 1..=6
+pub fn Method.from_tag(tag: u16) -> Option<Method>
+
+@derive(Eq, Show)
+pub struct Request {
+    pub method: Method
+    pub url: str
+    pub headers: str     // CRLF-separated "Name: value\r\n" lines
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16      // 0 = fetch transport error (body holds error text)
+    pub headers: str
+    pub body: Vec<u8>
+}
+pub fn Response.is_ok(r: Response) -> bool
+pub fn Response.is_transport_error(r: Response) -> bool
+pub fn Response.body_text(r: Response) -> str   // lossy UTF-8 fallback ""
+
+@derive(Eq, Show)
+pub struct Outgoing { pub id: u64, pub request: Request }
+@derive(Eq, Show)
+pub struct Incoming { pub id: u64, pub response: Response }
+
+pub struct Bridge { /* private next_id, outgoing, incoming */ }
+
+pub fn Bridge.new() -> Bridge
+pub fn Bridge.send(
+    mut b: Bridge,
+    method: Method,
+    url: str,
+    headers: str = "",
+    body: [u8] = b"",
+) -> u64                                      // returns request id (starts at 1)
+
+pub fn Bridge.outgoing_count(b: Bridge) -> u64
+pub fn Bridge.incoming_count(b: Bridge) -> u64
+
+pub fn Bridge.write_next(mut b: Bridge, mut out: [u8]) -> u64
+// 0 if no queued request; else required encoded length. Writes request and removes it
+// only if out.len() >= required; if too small nothing is removed and returns required length.
+
+pub fn Bridge.complete(mut b: Bridge, bytes: [u8]) -> bool
+// decodes one response frame and queues it; false on malformed bytes
+
+pub fn Bridge.take_response(mut b: Bridge) -> Option<Response>
+pub fn Bridge.take_response_for(mut b: Bridge, id: u64) -> Option<Response>
+// FIFO / id-matched; leaves other queued responses intact
+```
+
+### 6.2 Wire format (`mary.client.wire`)
+
+Constants: `MAGIC_REQUEST = 0x4D525931u32` ("MRY1"), `MAGIC_RESPONSE = 0x4D525932u32`
+("MRY2"). All integers little-endian. Method tags: GET=1, POST=2, PUT=3, PATCH=4, DELETE=5,
+HEAD=6.
+
+Request frame:
+`magic:u32`, `id:u64`, `method:u16`, `url_len:u32`, `url` bytes,
+`headers_len:u32`, `headers` bytes, `body_len:u32`, `body` bytes.
+
+Response frame:
+`magic:u32`, `id:u64`, `status:u16`, `headers_len:u32`, `headers` bytes,
+`body_len:u32`, `body` bytes.
+
+Exact fixed fixture (request id=1, GET /x, empty headers/body):
+hex `3159524d01000000000000000100020000002f780000000000000000`
+(both Blood and JS tests assert this).
+
+Codec functions in `namespace mary.client.wire`:
+- `encode_request(item: mary.client.Outgoing, mut out: [u8]) -> u64`
+  returns required byte length; writes only when `out` is large enough
+- `decode_request(bytes: [u8]) -> mary.client.Outgoing fails { std.Malformed }`
+- `encode_response(item: mary.client.Incoming, mut out: [u8]) -> u64`
+- `decode_response(bytes: [u8]) -> mary.client.Incoming fails { std.Malformed }`
+
+Decoders reject bad magic, unknown method tags, truncated input, and trailing bytes.
+
+### 6.3 JavaScript host (`mary.client/js/fetch_bridge.js`)
+
+ES module, zero dependencies, no browser framework (no React/Vue needed).
+
+Exports:
+- `encodeRequest({ id, method, url, headers, body }) -> Uint8Array`
+  - `method` string ("GET" etc.), `id` number/BigInt, `body` Uint8Array/string
+  - returns request frame; flat shape `{ id, method, url, headers, body }`
+- `decodeRequest(bytes) -> { id: BigInt, method, url, headers, body: Uint8Array }`
+- `encodeResponse({ id, status, headers, body }) -> Uint8Array`
+- `decodeResponse(bytes) -> { id: BigInt, status, headers, body: Uint8Array }`
+- `parseHeaderLines(lines) -> object` (lowercased keys, comma-joined duplicates)
+- `pumpFetchBridge(instance, handle, options = {}) -> Promise<number>`
+
+`pumpFetchBridge` options:
+- `baseUrl?: string` — resolves relative request URLs via `new URL(url, baseUrl)`
+- `fetchImpl?: Function` — defaults to `globalThis.fetch`
+- `headers?: object` — extra headers merged over request headers
+- `init?: object` — extra `RequestInit` fields; method/headers/body from request override
+  `init.method` and `init.headers` (headers merged with request headers)
+- `onComplete?: (completedCount) => void` — called after pump if any responses delivered
+
+Required Wasm exports on `instance.exports`:
+- `memory` — WebAssembly.Memory
+- `blood_alloc(len, align) -> i32/u32` — Blood runtime allocator (16-byte align used)
+- `blood_free(ptr, len)`
+- `mary_fetch_write_next(handle: u64, outPtr: i32, outLen: i32) -> u64`
+- `mary_fetch_complete(handle: u64, bytesPtr: i32, bytesLen: i32) -> bool`
+
+JS pump algorithm:
+1. Calls `mary_fetch_write_next(handle, 0, 0)` -> required length (0 = queue empty).
+2. `blood_alloc(need, 16)`, calls `mary_fetch_write_next(handle, ptr, need)` which writes
+   frame and dequeues; copies bytes; frees request buffer.
+3. Decodes request, calls `fetch`, captures status/headers/body; on fetch rejection encodes
+   `status: 0` with `headers: ""` and error message as UTF-8 body.
+4. Encodes response, allocates, copies, calls `mary_fetch_complete(handle, ptr, len)`, frees.
+5. Repeats until no queued requests. Returns count; `onComplete` fires once if count > 0.
+
+### 6.4 Wiring Blood Wasm exports
+
+The app package needs `ffi: Ffi { symbols: [ ...exports... ] }` for its `@export`s (own package
+symbols) and exports functions backed by `std.hot` boxed state. Minimal pattern (see
+`examples/notes/blood-ui/app.blood`):
+
+```blood
+namespace blood_ui
+
+@export("ui_open")
+pub fn ui_open() -> u64 {
+    let st: State = State.new()
+    let _ = st.refresh()                  // queues GET /api/notes
+    std.hot.box_new<State>(move st)
+}
+
+@export("ui_close")
+pub fn ui_close(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+@export("ui_refresh")
+pub fn ui_refresh(handle: u64) -> bool {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move st) }
+    let _ = st.refresh()
+    true
+}
+
+@export("mary_fetch_write_next")
+pub fn fetch_write_next(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move st) }
+    st.bridge.write_next(mut out)
+}
+
+@export("mary_fetch_complete")
+pub fn fetch_complete(handle: u64, bytes: [u8]) -> bool {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move st) }
+    st.bridge.complete(bytes)
+}
+
+@export("ui_render")
+pub fn ui_render(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(st) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move st) }
+    st.drain()
+    let html: str = st.render()
+    let need: u64 = html.len()
+    if out.len() < need { return need }
+    let src: [u8] = html
+    for i in 0..need { out[i] = src[i] }
+    need
+}
+```
+
+`std.hot.box_new<T>` / `try_box_take` / `box_put` / `try_box_drop` require `T: std.Storable`.
+The state struct must be `Storable`-compatible (fields like `Vec`, `str`, bridge, DTOs work).
+
+Browser host JS (`examples/notes/blood-ui/web/host.js`) uses:
+```js
+import { pumpFetchBridge } from './fetch_bridge.js';
+
+const { instance } = await WebAssembly.instantiate(await (await fetch('ui.wasm')).arrayBuffer(), {});
+const e = instance.exports;
+if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
+const handle = e.ui_open();               // u64 -> BigInt
+await pumpFetchBridge(instance, handle, { baseUrl: location.origin });
+// call ui_render two-step into an allocated buffer, render HTML into DOM
+```
+
+### 6.5 UI options for the browser
+
+- **Blood-native GPU UI (`pkg/ui` + `pkg/ui/web`)**: immediate-mode UI in Blood compiled to
+  Wasm; `ui.web` is a reusable browser host adapter (WebGPU with Canvas2D fallback, input/IME
+  bridge, accessibility projection). It is a rendering/UI library, not a full router/state
+  framework; it uses zero-import Wasm and host drives frames via exports (`open_surface`,
+  `step_surface`, etc.; see `tools/ui-preview` in the Blood repo).
+- **Minimal DOM host (starter default)**: Blood produces an HTML fragment string and JS sets
+  `innerHTML`; no npm/framework dependencies, good smoke-test/starter. Escape untrusted HTML in
+  Blood (`escape_html` pattern in `examples/notes/blood-ui/state.blood`).
+- **Conventional Vue/React**: valid choice for DOM/CSS/SEO-heavy sites; keep Blood server API
+  and share contract/OpenAPI. Not required; Mary's browser bridge does not depend on any JS
+  framework.
+- Browser constraints: no sockets in Wasm; no direct `pkg/http` client; `mary.client` uses JS
+  `fetch`; same-origin apps need no CORS, cross-origin use `mary.Cors`. Browser host still needs
+  an HTML page + small JS loader; "UI in Wasm" does not mean zero HTML/JS.
+
+---
+
+## 7. Full-stack workspace template (`examples/notes`)
+
+```text
+examples/notes/
+├── shared/                 pure DTO package (caps: [])
+│   ├── package.blood
+│   └── notes.blood         Note { id, title }, NewNote { title } with @derive(std.Json)
+├── blood-server/           native Blood package
+│   ├── package.blood       deps: mary, http, tls, tls.awslc, shared
+│   ├── main.blood          Notes service/layer, API + /*path UI catch-all, TLS env branch
+│   └── server_tests.blood  loopback API + UI bundle tests
+├── blood-ui/               Wasm UI package
+│   ├── package.blood       caps: [], deps: mary.client, shared, ffi symbols for exports
+│   ├── state.blood         State { bridge, notes, status }, render/escape/drain logic
+│   ├── app.blood           @export ABI wrappers (ui_*, mary_fetch_*)
+│   ├── state_tests.blood   render/response tests
+│   ├── app_tests.blood     full export ABI test (open, write_next, complete, render)
+│   └── web/
+│       ├── index.html      tiny shell
+│       └── host.js         loads ui.wasm, pumps fetch, renders Blood HTML
+├── build.sh                builds ui.wasm + copies web/* and fetch_bridge.js to dist
+├── Dockerfile              multi-stage Ubuntu build -> distroless nonroot runtime
+└── README.md
+```
+
+Manifest details:
+- `examples/notes` packages are **members of the repository root workspace** (`workspace.blood`
+  members list). There is no separate `examples/notes/workspace.blood` because `.Path`
+  dependencies require a common workspace ancestor. To extract the starter into its own repo,
+  add a workspace there and mirror the grants from the root `workspace.blood`.
+- `blood-server` needs full Host capabilities on its own package (`caps` includes `.Env`,
+  `.Stdio`, `.Tty` etc.) because `main` provides `std.sys.Host`; its `Dep` caps for `mary`/`http`
+  remain the narrower six caps. `blood-server` also depends on `tls` and `tls.awslc`
+  (`allow_ffi: true`) for HTTPS.
+- Root workspace `grants` currently:
+  `Grant { via: ["http", "schedule"], caps: [.Clock] }`,
+  `Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }`.
+  No `http -> tls` grant because `tls` is a direct dependency in workspace packages.
+
+Build and run:
+```sh
+# from examples/notes (or any dir in workspace; root workspace is found upward)
+blood pkg lock
+blood check
+blood test
+blood lint
+./build.sh                         # requires wasm-ld; outputs blood-ui/dist/{ui.wasm,index.html,host.js,fetch_bridge.js}
+blood run blood_server.main        # plain HTTP on 0.0.0.0:8080
+# or build server binary:
+blood build blood_server.main -o /tmp/notes-server
+```
+
+Environment variables for the example server:
+- `BLOOD_UI_DIR` — UI asset directory (default `blood-ui/dist`)
+- `BLOOD_TLS_CERT` — PEM certificate chain path (with `BLOOD_TLS_KEY` switches to HTTPS only on 8443)
+- `BLOOD_TLS_KEY` — PEM unencrypted private key path
+- `BLOOD_TLS_NAMES` — comma-separated DNS names for the identity (default `localhost`)
+
+Example API:
+- `GET /api/notes` -> `[{"id":1,"title":"Welcome to Mary"}]`
+- `GET /api/notes/{id}` -> note or RFC 9457 404
+- `POST /api/notes` body `{"title":"..."}` -> 201 note (empty title -> 422 problem)
+- `GET /*path` -> UI bundle (`index.html` fallback for client routes, `ui.wasm` MIME `application/wasm`)
+
+### Docker deployment
+
+`examples/notes/Dockerfile` (build context = repository root):
+- Build stage `ubuntu:24.04`: apt installs `ca-certificates curl clang lld git` (lld provides
+  `wasm-ld`), installs Blood via installer, copies repo, runs `blood pkg lock`, builds UI via
+  `examples/notes/build.sh`, builds native server via `blood build blood_server.main`.
+  Lock/build steps are combined in one `RUN` layer to avoid overlayfs EXDEV on Blood's cache.
+- Runtime stage `gcr.io/distroless/cc-debian12:nonroot`: copies `/app/blood-server`, `/app/ui`,
+  CA certificates. Image size about 11.5 MB. `BLOOD_UI_DIR=/app/ui`, exposes `8080 8443`,
+  entrypoint `/app/blood-server`.
+
+Build/run:
+```sh
+docker build -f examples/notes/Dockerfile -t mary-notes .
+# HTTP:
+docker run --rm -p 8080:8080 mary-notes
+# HTTPS (mount readable certs):
+docker run --rm -p 8443:8443 -v "$PWD/certs:/certs:ro" \
+  -e BLOOD_TLS_CERT=/certs/fullchain.pem \
+  -e BLOOD_TLS_KEY=/certs/privkey.pem \
+  -e BLOOD_TLS_NAMES=example.com,www.example.com \
+  mary-notes
+```
+
+Notes:
+- Container runs non-root; cert/key mounted files must be readable (e.g. `chmod 644` or Docker
+  secrets with correct ownership). `tls_server` reads files as the app user.
+- No Hugo or static-site generator: Blood compiles UI to Wasm and serves it directly.
+- Verified: Docker image builds; HTTP and HTTPS container flows return API JSON and `ui.wasm`
+  with `application/wasm`.
+
+---
+
+## 8. Blood language quick reference for agents working here
+
+Blood idioms / pitfalls relevant to this repo:
+- No `let mut`: `let x = ...` locals are mutable by default.
+- No trailing semicolons; one statement per line; `//` and `///` comments only (`/* */` refused).
+- Parameters borrow by default; `mut`/`move` at signature and call site for mut/exclusive/owned.
+- `.len()` is a method; `arr[i]` traps out of bounds; use `.get(i)?` / `.get_view(i)` for safe
+  access; `str` slicing traps on non-UTF-8 boundaries.
+- `fn f(...) -> T needs { S } fails { E }` (`needs`/`fails` after return type).
+- `?` propagates failures; `??` provides fallback; `try { f()? } catch { E { .. } => ... }`;
+  `try f()` returns `Result` for a single-error fails call. `fail E.Variant` or
+  `fail E { ... }`. `catch` arms can use `err => ...`; avoid `_ =>` when exhaustive.
+- `match` copies enum payloads; move with `.clone()`/`std.mem.replace`; linear values
+  (`tls.Server`, `BoundServer`, `SignalWatcher`, `ServerHandle` etc.) must be consumed exactly
+  once (`move`, `close(move x)`), and `match move`/`try` may be needed. `errdefer`/`defer` for
+  cleanup.
+- No `as` casts; use `.to_u64()`, `.to_u32()`, `.to_u8()`, etc.
+- No `+` for strings; `s.push(t)`, `"$x"` / `"${expr}"`, `r"..."`/`r#"..."#` raw, `$$` literal $.
+- `for i in 0..n`, `1..=n`; `for x in vec` borrows; `for x in move vec` consumes; `continue(...)`
+  stateful loop.
+- `Vec.with_capacity<T>(n)`, `Vec.new<T>()`, `Map.new<K,V>()`, `Vec.filled`, `v.push`, `v.pop()`,
+  `v.get(i)?`, `v.get_view(i)`, `v.view_of()`, `v.slice(a,b)`.
+- `Shared.with_mutex<T,R>(s, |mut t: T| -> R { ... })`; closures passed to APIs with `mut`
+  params need `|mut x: T|`; annotations often required for closures.
+- Warnings from `blood lint` include `unmarked_copy`: add `@derive(Copy)` for value-only
+  structs/enums or mark affine in `blood-lint.json`; keep lint at 0 findings.
+- `dbg(expr)` writes stderr in tests; `blood test --show-output`.
+- `@derive(std.Json)` on DTOs; no manual JSON parsing in handlers when `@http.body` applies.
+- `@derive(http.Api)` services expose `*.Http.App`, `*.Http.Client`, `*.Http.Url`,
+  `*.Http.contract()`, `*.Http.Routes`, `*.Http.Route`, `*.Http.handle`.
+- Test names share `fn` namespace; keep test names distinct from functions.
+- `pub` exports; `priv` is file/namespace/package visibility per Blood rules.
+
+---
+
+## 9. Verification and editing checklist
+
+Run before/after edits:
+
+```sh
+blood pkg lock             # if any package.blood changed
+blood check                # type/effect/layer checks across workspace
+blood test                 # Blood tests (example: 16 passed)
+blood lint                 # must report 0 findings
+node --test mary.client/js/fetch_bridge.test.mjs   # 6 JS tests
+```
+
+When changing public API or behavior:
+1. Update `mary/README.md` / `mary.client/README.md` / `examples/notes/README.md` and this
+   `llms.txt` (keep `LLM.txt` in sync).
+2. Update `skills/mary/SKILL.md` and `AGENTS.md` if workflow/rules changed.
+3. Add/extend tests:
+   - middleware: `mary/middleware_tests.blood`
+   - responses/static/openapi/TLS helper type paths: `mary/server_tests.blood`
+   - UI bundle serving/SPA fallback: `mary/web_tests.blood`
+   - bridge codec/bridge behavior: `mary.client/fetch_tests.blood`
+   - JS codec/fetch pump: `mary.client/js/fetch_bridge.test.mjs`
+   - example server/UI: `examples/notes/blood-server/server_tests.blood`,
+     `examples/notes/blood-ui/state_tests.blood`, `app_tests.blood`
+4. If cert/TLS behavior changes, test with a real self-signed **leaf** cert (`CA:FALSE`,
+   `keyUsage=digitalSignature`, `extendedKeyUsage=serverAuth`, SAN DNS) and `curl -k` or
+   `openssl s_client`; avoid CA:TRUE self-signed certs (rejected as CaAsLeaf).
+5. If Dockerfile changes, run:
+   `docker build -f examples/notes/Dockerfile -t mary-notes .` and smoke-test HTTP/HTTPS.
+   Remember `wasm-ld` is installed by `lld` in build stage; keep build steps in one layer.
+
+Repository-specific rules (`AGENTS.md`):
+- Prefer `@derive(http.Api)` schema-first services over hand-rolled routers.
+- Extend middleware as `http.App` layers with `routes` forwarding; avoid globals.
+- Never weaken `ProblemErrors` redaction, `static_file` traversal/dotfile defaults, or
+  `serve_bundle` fallback rules.
+- Use `tls.awslc` for real HTTPS; `tls.Unaudited` only for tests/experiments.
+- Keep Docker runtime minimal/non-root; document env vars/ports/cert permissions.
+
+---
+
+## 10. Known limitations and boundaries
+
+- Blood is pre-alpha; no backward compatibility before 1.0; pinned official packages in
+  `package.lock` (currently Blood 0.0.28).
+- Mary 0.1.0 is a small opinionated layer, not a complete nginx/Gin replacement. Missing Mary
+  wrappers for multi-domain reverse proxy/virtual host dispatch (primitives in `pkg/http`:
+  `HostRouter`, `Outcome.Pipe`, `PipeLane.Live`), ACME, request compression/caching, and
+  full-stack client routing/history/storage.
+- `mary.tls_server` loads one TLS identity; multi-domain SNI uses `tls.ServerConfig` directly.
+- Mary's TLS helper serves HTTP/1.1 over TLS 1.3; HTTP/2 requires `http.accept_tls`/`H2Socket`.
+- `mary.serve_tls_graceful` internally fixes `PipeLane.None`; a custom reverse proxy needs
+  its own `http.Exchange` + `PipeLane.Live` setup.
+- Runtime traps (out-of-bounds, overflow, refined type violation) are fatal process exits
+  (status 101); middleware cannot recover. Prefer recoverable `fails`/`?`/`.get()`/
+  `checked_add`.
+- `@http.get(public: true)` is OpenAPI metadata only; enforce auth explicitly.
+- Browser Wasm UI still requires HTML/JS host; no sockets in Wasm; `mary.client` uses JS fetch.
+- Static UI caching: fingerprinted assets get immutable cache; `index.html` gets `no-cache`;
+  rename assets with content hashes when long caching is enabled.
+- Security: HTML render helpers in the starter escape `&`, `<`, `>`; for rich HTML or
+  untrusted attributes use `pkg/html` escaping. Keep secrets out of logs and TLS key files
+  readable only by the runtime user where possible (Docker nonroot note above).

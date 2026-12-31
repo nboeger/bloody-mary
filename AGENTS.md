@@ -9,7 +9,7 @@ This repo is a Blood workspace with two framework packages and one runnable star
   plus `Dockerfile` (distroless runtime) and optional HTTPS via `tls.awslc`
 - `skills/mary/SKILL.md` — reusable agent skill
 
-Read the relevant README and skill before changing or using the framework.
+Read `llms.txt` (or `LLM.txt`), the relevant README, and `skills/mary/SKILL.md` before changing or using the framework. `llms.txt` and `LLM.txt` must stay in sync.
 
 ## Ground rules
 

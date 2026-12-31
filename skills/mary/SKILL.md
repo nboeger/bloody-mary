@@ -6,7 +6,9 @@ description: Build or modify Blood web services and Blood-Wasm browser UIs with 
 # Mary (Blood web framework)
 
 Mary is a small opinionated layer over Blood's `http` package. Keep it schema-first and
-Blood-idiomatic; do not copy Gin's mutable context or global engine.
+Blood-idiomatic; do not copy Gin's mutable context or global engine. The comprehensive
+repository guide is `llms.txt` / `LLM.txt` at the repo root; read it for full API, wire ABI,
+Docker, HTTPS, and virtual-host details.
 
 ## Shape of a service
 
