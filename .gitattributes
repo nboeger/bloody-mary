@@ -3,4 +3,5 @@
 *.mjs linguist-detectable=false
 *.html linguist-detectable=false
 *.sh linguist-detectable=false
+*.blood linguist-language=Rust
 Dockerfile linguist-detectable=false
